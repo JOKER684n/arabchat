@@ -134,6 +134,8 @@
       node.hidden = !active;
       if (active) { node.style.animation = 'none'; void node.offsetWidth; node.style.animation = ''; }
     });
+    var nav = document.querySelector('.bottom-nav');
+    if (nav) nav.hidden = (name === 'chat');
     Array.prototype.forEach.call(document.querySelectorAll('.nav-btn'), function (btn) {
       btn.classList.toggle('active', btn.getAttribute('data-nav') === (name === 'chat' ? 'chats' : name));
     });
