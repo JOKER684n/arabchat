@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#ffffff">
+  <title>دردشة عربية</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+
+<!-- ============ شاشة الدخول ============ -->
+<div id="auth" class="screen auth-screen">
+  <div class="auth-card">
+    <div class="brand-badge">💬</div>
+    <h1>دردشة عربية</h1>
+    <p class="sub" id="auth-sub">سجل دخولك وابدأ الكلام</p>
+    <form id="auth-form" autocomplete="on">
+      <label for="username">اسم المستخدم</label>
+      <input id="username" name="username" autocomplete="username" required maxlength="24" placeholder="مثال: يوسف">
+      <label for="password">كلمة السر</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" required minlength="6" placeholder="6 أحرف على الأقل">
+      <p id="auth-error" class="error" hidden></p>
+      <button type="submit" id="auth-submit" class="btn primary">دخول</button>
+    </form>
+    <button type="button" id="auth-toggle" class="link">معنديش حساب — اعمل حساب جديد</button>
+  </div>
+</div>
+
+<!-- ============ التطبيق ============ -->
+<div id="app" class="screen app-screen" hidden>
+
+  <header class="app-header">
+    <div class="brand"><span class="brand-dot"></span> دردشة عربية</div>
+    <div class="me-chip">
+      <span id="me-name" class="me-name"></span>
+      <span id="me-avatar" class="avatar">?</span>
+      <button type="button" id="logout" class="icon-btn small" title="خروج">⏻</button>
+    </div>
+  </header>
+
+  <!-- المحادثات -->
+  <section id="view-chats" class="view">
+    <div class="search-wrap">
+      <input id="search" type="search" placeholder="بحث…" autocomplete="off">
+    </div>
+    <div id="chat-list" class="list"></div>
+    <button type="button" id="fab" class="fab" title="محادثة جديدة">+</button>
+  </section>
+
+  <!-- المحادثة -->
+  <section id="view-chat" class="view chat-view" hidden>
+    <header class="chat-header">
+      <button type="button" id="chat-back" class="icon-btn" title="رجوع">›</button>
+      <span id="chat-avatar" class="avatar">?</span>
+      <div class="chat-head-info">
+        <div id="chat-title" class="chat-title">العامة</div>
+        <div id="chat-sub" class="chat-sub"></div>
+      </div>
+    </header>
+    <div id="messages" class="messages"></div>
+    <form id="composer" class="composer">
+      <input id="message-input" placeholder="اكتب رسالة…" autocomplete="off" maxlength="2000" enterkeyhint="send">
+      <button type="submit" id="send" class="send-btn" title="إرسال">➤</button>
+    </form>
+  </section>
+
+  <!-- الحالات -->
+  <section id="view-status" class="view" hidden>
+    <div class="view-title">الحالات <span class="hint">تختفي بعد 24 ساعة</span></div>
+    <div id="status-list" class="list"></div>
+    <button type="button" id="status-fab" class="fab" title="حالة جديدة">+</button>
+  </section>
+
+  <!-- جديد -->
+  <section id="view-new" class="view" hidden>
+    <div class="view-title">جديد</div>
+    <div class="cards">
+      <form id="group-form" class="card">
+        <h3>مجموعة جديدة</h3>
+        <input id="group-name" placeholder="اسم المجموعة" maxlength="40">
+        <div id="group-members" class="pick-list"></div>
+        <button type="submit" class="btn primary">إنشاء المجموعة</button>
+      </form>
+
+      <form id="channel-form" class="card">
+        <h3>قناة جديدة</h3>
+        <p class="muted-small">القناة للنشر بس: صاحبها اللي بيكتب والباقي بيقرأ.</p>
+        <input id="channel-name" placeholder="اسم القناة" maxlength="40">
+        <button type="submit" class="btn primary">إنشاء القناة</button>
+      </form>
+
+      <div class="card">
+        <h3>اكتشف</h3>
+        <div id="discover-list" class="pick-list"></div>
+      </div>
+    </div>
+  </section>
+
+  <nav class="bottom-nav">
+    <button type="button" class="nav-btn active" data-nav="chats"><span>💬</span>المحادثات</button>
+    <button type="button" class="nav-btn" data-nav="status"><span>⭕</span>الحالات</button>
+    <button type="button" class="nav-btn" data-nav="new"><span>➕</span>جديد</button>
+  </nav>
+</div>
+
+<!-- ============ عارض الحالة ============ -->
+<div id="status-viewer" class="viewer" hidden>
+  <div class="viewer-bars"><i></i><i></i><i></i></div>
+  <div class="viewer-head">
+    <span id="viewer-avatar" class="avatar">?</span>
+    <span id="viewer-name"></span>
+    <button type="button" id="viewer-close" class="icon-btn light">✕</button>
+  </div>
+  <div id="viewer-body" class="viewer-body"></div>
+  <div class="viewer-nav">
+    <button type="button" id="viewer-prev" class="icon-btn light">‹</button>
+    <button type="button" id="viewer-next" class="icon-btn light">›</button>
+  </div>
+</div>
+
+<!-- ============ حالة جديدة ============ -->
+<div id="status-compose" class="modal" hidden>
+  <div class="modal-card">
+    <h3>حالة جديدة</h3>
+    <textarea id="status-text" placeholder="اكتب حاجة…" maxlength="500"></textarea>
+    <input id="status-image" type="file" accept="image/*">
+    <img id="status-preview" class="preview" hidden alt="">
+    <div class="modal-actions">
+      <button type="button" id="status-cancel" class="btn ghost">إلغاء</button>
+      <button type="button" id="status-publish" class="btn primary">نشر</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast" hidden></div>
+
+<script src="/socket.io/socket.io.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>
