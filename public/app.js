@@ -117,7 +117,11 @@
       pick_photo: 'اختار صورة',
       err_generic: 'حصل خطأ، جرب تاني',
       photo_alt: 'صورة',
-      status_alt: 'حالة'
+      status_alt: 'حالة',
+      offline_note: 'مفيش نت — الرسايل هتتبعت أول ما النت يرجع',
+      pending_note: 'لسه هتتبعت',
+      need_net_first: 'محتاج نت أول مرة عشان تسجل الدخول',
+      back_online: 'رجع النت ✅'
     },
     en: {
       app_name: 'Arab Chat',
@@ -204,7 +208,11 @@
       pick_photo: 'Pick a photo',
       err_generic: 'Something went wrong, try again',
       photo_alt: 'Photo',
-      status_alt: 'Status'
+      status_alt: 'Status',
+      offline_note: 'No connection — messages will send when you are back online',
+      pending_note: 'Waiting to send',
+      need_net_first: 'You need a connection the first time you sign in',
+      back_online: 'Back online ✅'
     }
   };
 
@@ -320,11 +328,157 @@
     });
   });
 
+  /* ======================= تخزين محلي (عشان يشتغل من غير نت) ======================= */
+  var DB_NAME = 'arabchat-offline';
+  var DB_VERSION = 1;
+  var dbPromise = null;
+  var offline = false;
+
+  function idb() {
+    if (dbPromise) return dbPromise;
+    dbPromise = new Promise(function (resolve, reject) {
+      if (!window.indexedDB) { reject(new Error('no indexeddb')); return; }
+      var req = indexedDB.open(DB_NAME, DB_VERSION);
+      req.onupgradeneeded = function () {
+        var db = req.result;
+        if (!db.objectStoreNames.contains('kv')) db.createObjectStore('kv');
+        if (!db.objectStoreNames.contains('msgs')) db.createObjectStore('msgs');
+        if (!db.objectStoreNames.contains('outbox')) db.createObjectStore('outbox', { keyPath: 'localId' });
+      };
+      req.onsuccess = function () { resolve(req.result); };
+      req.onerror = function () { reject(req.error || new Error('idb error')); };
+    }).catch(function (err) { dbPromise = null; throw err; });
+    return dbPromise;
+  }
+
+  function idbStore(name, mode) {
+    return idb().then(function (db) {
+      return db.transaction(name, mode || 'readonly').objectStore(name);
+    });
+  }
+
+  function idbGet(name, key) {
+    return idbStore(name).then(function (s) {
+      return new Promise(function (resolve, reject) {
+        var req = s.get(key);
+        req.onsuccess = function () { resolve(req.result); };
+        req.onerror = function () { reject(req.error); };
+      });
+    }).catch(function () { return undefined; });
+  }
+
+  function idbAll(name) {
+    return idbStore(name).then(function (s) {
+      return new Promise(function (resolve, reject) {
+        var req = s.getAll();
+        req.onsuccess = function () { resolve(req.result || []); };
+        req.onerror = function () { reject(req.error); };
+      });
+    }).catch(function () { return []; });
+  }
+
+  function idbPut(name, key, value) {
+    return idbStore(name, 'readwrite').then(function (s) {
+      return new Promise(function (resolve, reject) {
+        var req = key == null ? s.put(value) : s.put(value, key);
+        req.onsuccess = function () { resolve(true); };
+        req.onerror = function () { reject(req.error); };
+      });
+    }).catch(function () { return false; });
+  }
+
+  function idbDel(name, key) {
+    return idbStore(name, 'readwrite').then(function (s) {
+      return new Promise(function (resolve, reject) {
+        var req = s.delete(key);
+        req.onsuccess = function () { resolve(true); };
+        req.onerror = function () { reject(req.error); };
+      });
+    }).catch(function () { return false; });
+  }
+
+  function idbClear(name) {
+    return idbStore(name, 'readwrite').then(function (s) {
+      return new Promise(function (resolve) {
+        var req = s.clear();
+        req.onsuccess = function () { resolve(true); };
+        req.onerror = function () { resolve(false); };
+      });
+    }).catch(function () { return false; });
+  }
+
+  function pathForKey(k) {
+    if (k === 'public') return '/api/messages?scope=public';
+    var parts = String(k).split(':');
+    return '/api/messages?scope=' + parts[0] + '&id=' + parts[1];
+  }
+
+  function chatKeyFromPath(path) {
+    if (path.indexOf('/api/messages?') !== 0) return null;
+    var scope = /[?&]scope=([a-z]+)/.exec(path);
+    if (!scope) return null;
+    if (scope[1] === 'public') return 'public';
+    var id = /[?&]id=(\d+)/.exec(path);
+    return scope[1] + ':' + (id ? id[1] : '');
+  }
+
+  function cacheRead(path) {
+    var k = chatKeyFromPath(path);
+    if (k) {
+      return idbGet('msgs', k).then(function (row) {
+        return row && row.list ? { messages: row.list } : undefined;
+      });
+    }
+    if (path === '/api/statuses') return idbGet('kv', 'statuses').then(function (v) { return v ? { statuses: v } : undefined; });
+    if (path === '/api/overview') return idbGet('kv', 'overview').then(function (v) { return v ? { last: v } : undefined; });
+    if (path === '/api/conversations') return idbGet('kv', 'conversations');
+    if (path === '/api/me') return idbGet('kv', 'me').then(function (v) { return v ? { user: v } : undefined; });
+    return Promise.resolve(undefined);
+  }
+
+  function cacheWrite(path, data) {
+    if (!data) return Promise.resolve(false);
+    var k = chatKeyFromPath(path);
+    if (k && data.messages) return idbPut('msgs', k, { list: data.messages, savedAt: Date.now() });
+    if (path === '/api/statuses' && data.statuses) return idbPut('kv', 'statuses', data.statuses);
+    if (path === '/api/overview' && data.last) return idbPut('kv', 'overview', data.last);
+    if (path === '/api/conversations') return idbPut('kv', 'conversations', data);
+    if (path === '/api/me' && data.user) return idbPut('kv', 'me', data.user);
+    return Promise.resolve(false);
+  }
+
+  function saveChatCache(k, list) {
+    if (!k || !list) return Promise.resolve(false);
+    return idbPut('msgs', k, { list: list, savedAt: Date.now() });
+  }
+
+  function clearLocal() {
+    return Promise.all(['kv', 'msgs', 'outbox'].map(idbClear)).catch(function () {});
+  }
+
+  /* ======================= حالة الاتصال ======================= */
+  function setOffline(on) {
+    offline = !!on;
+    var bar = el('offline-bar');
+    if (bar) bar.hidden = !offline;
+    document.documentElement.classList.toggle('is-offline', offline);
+  }
+
+  function markOffline() { if (!offline) setOffline(true); }
+  function markOnline() { if (offline) setOffline(false); }
+
+  function ping() {
+    return fetch('/healthz', { cache: 'no-store' })
+      .then(function (res) { return !!res && res.ok; })
+      .catch(function () { return false; });
+  }
+
   /* ======================= أدوات ======================= */
   function api(path, options) {
     options = options || {};
+    var method = options.method || 'GET';
     return fetch(path, {
-      method: options.method || 'GET',
+      method: method,
       headers: options.body ? { 'Content-Type': 'application/json' } : undefined,
       credentials: 'same-origin',
       body: options.body ? JSON.stringify(options.body) : undefined
@@ -335,7 +489,19 @@
           err.status = res.status;
           throw err;
         }
+        if (method === 'GET') {
+          if (path.indexOf('/api/messages?') !== 0) cacheWrite(path, data);
+          markOnline();
+        }
         return data;
+      });
+    }, function (netErr) {
+      // الشبكة وقعت: نرجع اللي متخزن، ولو مفيش نرمي الخطأ زي ما هو
+      if (method !== 'GET') throw netErr;
+      return cacheRead(path).then(function (cached) {
+        if (cached === undefined) throw netErr;
+        markOffline();
+        return cached;
       });
     });
   }
@@ -411,6 +577,7 @@
       body: { username: el('username').value.trim(), password: el('password').value }
     }).then(function (data) {
       S.me = data.user;
+      idbPut('kv', 'me', data.user);
       el('password').value = '';
       return boot();
     }).catch(function (err) {
@@ -423,8 +590,10 @@
     api('/api/logout', { method: 'POST' }).catch(function () {}).then(function () {
       if (S.socket) { S.socket.disconnect(); S.socket = null; }
       S.me = null; S.chat = null; S.messages = {}; S.unread = {}; S.last = {};
+      clearLocal();
       appScreen.hidden = true;
       authScreen.hidden = false;
+      setOffline(false);
       setAuthMode('login');
     });
   });
@@ -569,12 +738,43 @@
 
   function loadMessages(chat) {
     var query = '/api/messages?scope=' + chat.scope + (chat.id ? '&id=' + chat.id : '');
-    api(query).then(function (data) {
+    return api(query).then(function (data) {
       S.messages[chat.k] = data.messages;
-      if (data.messages.length) S.last[chat.k] = data.messages[data.messages.length - 1];
+      return mergePending(chat.k, S.messages[chat.k]);
+    }).then(function () {
+      var list = S.messages[chat.k] || [];
+      if (list.length) S.last[chat.k] = list[list.length - 1];
+      saveChatCache(chat.k, list);
       if (S.chat && S.chat.k === chat.k) renderMessages();
       if (S.view === 'chats') renderChatList();
     }).catch(function (err) { toast(err.message); });
+  }
+
+  /* الرسايل اللي لسه في طابور الإرسال لازم تفضل ظاهرة بعد أي تحديث */
+  function mergePending(k, list) {
+    return idbAll('outbox').then(function (rows) {
+      rows.forEach(function (row) {
+        if (row.key !== k) return;
+        var exists = list.some(function (m) { return m.id === row.localId; });
+        if (!exists) list.push(pendingMessage(row));
+      });
+      return list;
+    });
+  }
+
+  function pendingMessage(row) {
+    var p = row.payload || {};
+    return {
+      id: row.localId,
+      scope: p.scope,
+      body: p.body || '',
+      image: p.image || null,
+      created_at: new Date(row.createdAt || Date.now()).toISOString(),
+      from: { id: S.me ? S.me.id : 0, username: S.me ? S.me.username : '' },
+      dmUserId: p.scope === 'dm' ? p.id : undefined,
+      conversationId: p.scope === 'group' || p.scope === 'channel' ? p.id : undefined,
+      pending: true
+    };
   }
 
   function bubbleNode(msg) {
@@ -594,7 +794,14 @@
     if (msg.body) node.appendChild(el2('div', 'body', msg.body));
     var meta = el2('div', 'meta');
     meta.appendChild(el2('span', null, timeLabel(msg.created_at)));
-    if (mine) meta.appendChild(el2('span', 'tick', '✓'));
+    if (mine) {
+      var tick = el2('span', 'tick', msg.pending ? '⏳' : '✓');
+      if (msg.pending) {
+        node.classList.add('pending');
+        tick.title = t('pending_note');
+      }
+      meta.appendChild(tick);
+    }
     node.appendChild(meta);
     return node;
   }
@@ -665,19 +872,189 @@
     var text = input.value.trim();
     if (!text || !S.chat) return;
     input.value = '';
-
-    var payload = { scope: S.chat.scope, id: S.chat.id, body: text };
-    if (S.socket && S.socket.connected) {
-      S.socket.emit('message:send', payload, function (res) {
-        if (res && res.error) toast(res.error);
-      });
-    } else {
-      api('/api/messages', { method: 'POST', body: payload })
-        .then(function (data) { handleIncoming(data.message); })
-        .catch(function (err) { toast(err.message); });
-    }
+    sendChatMessage({ scope: S.chat.scope, id: S.chat.id, body: text });
     input.focus();
   });
+
+  /* ======================= إرسال + طابور الرسايل ======================= */
+  function sendChatMessage(payload, targetChat) {
+    var chat = targetChat || S.chat;
+    if (!chat) return;
+    var localId = 'local-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7);
+    var local = {
+      id: localId,
+      scope: payload.scope,
+      body: payload.body || '',
+      image: payload.image || null,
+      created_at: new Date().toISOString(),
+      from: { id: S.me.id, username: S.me.username },
+      dmUserId: payload.scope === 'dm' ? payload.id : undefined,
+      conversationId: payload.scope === 'group' || payload.scope === 'channel' ? payload.id : undefined,
+      pending: true
+    };
+    if (!S.messages[chat.k]) S.messages[chat.k] = [];
+    S.messages[chat.k].push(local);
+    S.last[chat.k] = local;
+    if (S.view === 'chat') {
+      messagesBox.appendChild(bubbleNode(local));
+      decorateBubbles();
+      messagesBox.scrollTop = messagesBox.scrollHeight;
+    }
+    renderChatList();
+    saveChatCache(chat.k, S.messages[chat.k]);
+
+    transmit(payload).then(function (serverMsg) {
+      markOnline();
+      replaceLocal(localId, serverMsg);
+    }, function (err) {
+      if (err && err.status) { dropLocal(localId); toast(err.message); return; }
+      // مفيش نت: الرسالة تفضل في الطابور وتتبعت لوحدها
+      queueMessage(payload, chat.k, localId);
+    });
+  }
+
+  /* بيبعت عبر السوكيت لو متصل، وإلا عن طريق الـ API */
+  function transmit(payload) {
+    return new Promise(function (resolve, reject) {
+      var done = false;
+      var timer = setTimeout(function () {
+        if (done) return;
+        done = true;
+        reject(new Error('timeout'));
+      }, 9000);
+
+      function finish(err, msg) {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        if (err) reject(err); else resolve(msg);
+      }
+
+      if (S.socket && S.socket.connected) {
+        S.socket.emit('message:send', payload, function (res) {
+          if (res && res.error) {
+            var err = new Error(serverText(res.error));
+            err.status = 400;
+            finish(err);
+            return;
+          }
+          finish(null, (res && res.message) || null);
+        });
+        return;
+      }
+
+      api('/api/messages', { method: 'POST', body: payload }).then(function (data) {
+        finish(null, data.message);
+      }, function (err) {
+        finish(err);
+      });
+    });
+  }
+
+  function queueMessage(payload, k, localId) {
+    return idbPut('outbox', null, {
+      localId: localId,
+      key: k,
+      payload: payload,
+      createdAt: Date.now(),
+      attempts: 0
+    });
+  }
+
+  function replaceLocal(localId, msg) {
+    if (!msg) return;
+    var k = messageKey(msg);
+    var list = S.messages[k];
+    if (!list) { handleIncoming(msg); return; }
+    var idx = -1;
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].id === localId) { idx = i; break; }
+    }
+    var exists = list.some(function (m) { return m.id === msg.id; });
+    if (idx >= 0) {
+      // لو السيرفر بعت الرسالة في السوكيت قبل الرد، نشيل المؤقتة بدل ما تتكرر
+      if (exists) list.splice(idx, 1);
+      else list[idx] = msg;
+    } else if (!exists) {
+      list.push(msg);
+    }
+    list.sort(function (a, b) { return new Date(a.created_at) - new Date(b.created_at); });
+    S.last[k] = list[list.length - 1];
+    saveChatCache(k, list);
+    if (S.chat && S.chat.k === k && S.view === 'chat') renderMessages();
+    renderChatList();
+  }
+
+  function dropLocal(localId) {
+    Object.keys(S.messages).forEach(function (k) {
+      var list = S.messages[k];
+      for (var i = list.length - 1; i >= 0; i--) {
+        if (list[i].id === localId) {
+          list.splice(i, 1);
+          if (!list.length) delete S.messages[k];
+          else S.last[k] = list[list.length - 1];
+        }
+      }
+      saveChatCache(k, S.messages[k] || []);
+    });
+    idbDel('outbox', localId);
+    if (S.view === 'chat') renderMessages();
+    renderChatList();
+  }
+
+  var flushing = false;
+  function flushOutbox() {
+    if (flushing) return Promise.resolve();
+    flushing = true;
+    return idbAll('outbox').then(function (rows) {
+      rows.sort(function (a, b) { return a.createdAt - b.createdAt; });
+      return rows.reduce(function (chain, row) {
+        return chain.then(function () { return sendQueued(row); });
+      }, Promise.resolve());
+    }).catch(function () {}).then(function () { flushing = false; });
+  }
+
+  function sendQueued(row) {
+    if (navigator.onLine === false) return Promise.resolve();
+    return transmit(row.payload).then(function (msg) {
+      return idbDel('outbox', row.localId).then(function () {
+        markOnline();
+        if (msg) replaceLocal(row.localId, msg);
+        else dropLocal(row.localId);
+      });
+    }, function (err) {
+      if (err && err.status) {
+        return idbDel('outbox', row.localId).then(function () {
+          dropLocal(row.localId);
+          toast(err.message);
+        });
+      }
+      row.attempts = (row.attempts || 0) + 1;
+      return idbPut('outbox', null, row);
+    });
+  }
+
+  function syncNow() {
+    if (!S.me) return;
+    flushOutbox();
+    refreshConversations().catch(function () {});
+    if (S.chat) loadMessages(S.chat);
+  }
+
+  window.addEventListener('online', function () {
+    ping().then(function (ok) { if (ok) { markOnline(); syncNow(); } });
+  });
+
+  window.addEventListener('offline', function () { setOffline(true); });
+
+  setInterval(function () {
+    if (!S.me) return;
+    if (offline || navigator.onLine === false) {
+      ping().then(function (ok) { if (ok) { markOnline(); syncNow(); } });
+      return;
+    }
+    idbAll('outbox').then(function (rows) { if (rows.length) flushOutbox(); });
+  }, 20000);
 
   /* مؤشر الكتابة */
   var typingTimer = null;
@@ -719,16 +1096,7 @@
     var chat = S.chat;
     resizeImage(file, function (dataUrl) {
       if (!chat) return;
-      var payload = { scope: chat.scope, id: chat.id, body: '', image: dataUrl };
-      if (S.socket && S.socket.connected) {
-        S.socket.emit('message:send', payload, function (res) {
-          if (res && res.error) toast(res.error);
-        });
-      } else {
-        api('/api/messages', { method: 'POST', body: payload })
-          .then(function (data) { handleIncoming(data.message); })
-          .catch(function (err) { toast(err.message); });
-      }
+      sendChatMessage({ scope: chat.scope, id: chat.id, body: '', image: dataUrl }, chat);
     });
   });
 
@@ -761,6 +1129,15 @@
   function connectSocket() {
     if (S.socket) return;
     S.socket = io();
+    S.socket.on('connect', function () {
+      markOnline();
+      flushOutbox();
+      if (S.me) refreshConversations().catch(function () {});
+      if (S.chat) loadMessages(S.chat);
+    });
+    S.socket.on('disconnect', function () {
+      if (navigator.onLine === false) setOffline(true);
+    });
     S.socket.on('message:new', handleIncoming);
     S.socket.on('status:new', function () {
       if (S.view === 'status') loadStatuses();
@@ -1051,6 +1428,8 @@
   });
 
   /* ======================= التشغيل ======================= */
+  var booted = false;
+
   function refreshConversations() {
     return api('/api/conversations').then(function (data) {
       S.users = data.users;
@@ -1075,23 +1454,61 @@
   function boot() {
     authScreen.hidden = true;
     appScreen.hidden = false;
+    paintMe();
+    if (S.me) idbPut('kv', 'me', S.me);
+    connectSocket();
+    if (!booted) { booted = true; showView('chats'); }
+    return refreshConversations().catch(function () {});
+  }
+
+  function showAuth() {
+    appScreen.hidden = true;
+    authScreen.hidden = false;
+    setAuthMode('login');
+  }
+
+  function applyConversations(data) {
+    if (!data) return;
+    S.users = data.users || [];
+    S.groups = data.groups || [];
+    S.channels = data.channels || [];
+    S.discover = data.discover || [];
+  }
+
+  function paintMe() {
+    if (!S.me) return;
     el('me-name').textContent = S.me.username;
     el('me-avatar').textContent = initial(S.me.username);
     paintAvatar(el('me-avatar'), S.me.username);
-    connectSocket();
-    showView('chats');
-    return refreshConversations().catch(function (err) { toast(err.message); });
   }
 
   applyTheme();
   applyLang();
 
+  /* 1) نفتح التطبيق من اللي متخزن على طول — يشتغل حتى من غير نت */
+  Promise.all([
+    idbGet('kv', 'me'),
+    idbGet('kv', 'conversations'),
+    idbGet('kv', 'overview')
+  ]).then(function (rows) {
+    if (rows[0] && !S.me) { S.me = rows[0]; boot(); }
+    if (rows[1]) { applyConversations(rows[1]); renderChatList(); renderNew(); }
+    if (rows[2]) {
+      Object.keys(rows[2]).forEach(function (k) { if (!S.last[k]) S.last[k] = rows[2][k]; });
+      renderChatList();
+    }
+    if (!navigator.onLine) setOffline(true);
+  }).catch(function () {});
+
+  /* 2) وبعدين نشوف السيرفر: تسجيل الدخول، تحديث البيانات، وطابور الإرسال */
   api('/api/me').then(function (data) {
     S.me = data.user;
-    return boot();
-  }).catch(function () {
-    appScreen.hidden = true;
-    authScreen.hidden = false;
-    setAuthMode('login');
+    boot();
+    flushOutbox();
+  }).catch(function (err) {
+    if (err && err.status === 401) { S.me = null; showAuth(); return; }
+    if (S.me) { setOffline(true); return; }
+    showAuth();
+    toast(t('need_net_first'));
   });
 })();

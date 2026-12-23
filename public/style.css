@@ -1066,3 +1066,26 @@ html[data-theme="dark"] .status-ring .avatar { background: var(--surface-2); }
   .modal-card { border-radius: 26px; }
   .modal-card::before { display: none; }
 }
+
+/* ======================= وضع من غير نت ======================= */
+.offline-bar {
+  flex: 0 0 auto;
+  padding: 7px 14px;
+  text-align: center;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.5;
+  color: #7a4a00;
+  background: #fff3d6;
+  border-bottom: 1px solid #f0dca8;
+}
+.offline-bar[hidden] { display: none; }
+[data-theme="dark"] .offline-bar {
+  color: #ffd79a;
+  background: #2a2216;
+  border-bottom-color: #3d3320;
+}
+
+.bubble.pending { opacity: .72; }
+.bubble.pending .meta .tick { animation: pending-pulse 1.4s ease-in-out infinite; }
+@keyframes pending-pulse { 0%, 100% { opacity: .4; } 50% { opacity: 1; } }

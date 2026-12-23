@@ -23,7 +23,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Cairo:wght@400..800&display=swap">
-  <link rel="stylesheet" href="/style.css?v=5">
+  <link rel="stylesheet" href="/style.css?v=6">
 </head>
 <body>
 
@@ -89,6 +89,10 @@
 
 <!-- ============ التطبيق ============ -->
 <div id="app" class="screen app-screen" hidden>
+
+  <div id="offline-bar" class="offline-bar" hidden>
+    <span data-i18n="offline_note">مفيش نت — الرسايل هتتبعت أول ما النت يرجع</span>
+  </div>
 
   <header class="app-header">
     <div class="brand">
@@ -287,6 +291,13 @@
 <div id="toast" class="toast" hidden></div>
 
 <script src="/socket.io/socket.io.js"></script>
-<script src="/app.js?v=5"></script>
+<script src="/app.js?v=6"></script>
+<script>
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', function () {
+      navigator.serviceWorker.register('/sw.js').catch(function () {});
+    });
+  }
+</script>
 </body>
 </html>
