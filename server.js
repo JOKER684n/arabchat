@@ -563,7 +563,7 @@ app.get('/app.apk', function (req, res) {
   if (!fs.existsSync(APP_APK)) return res.status(404).json({ error: 'ملف التطبيق مش موجود' });
   const size = fs.statSync(APP_APK).size;
   res.setHeader('Content-Type', 'application/vnd.android.package-archive');
-  res.setHeader('Content-Disposition', 'attachment; filename="arabchat-2.1.0.apk"');
+  res.setHeader('Content-Disposition', 'attachment; filename="arabchat-2.2.0.apk"');
   res.setHeader('Content-Length', String(size));
   res.setHeader('Cache-Control', 'public, max-age=600');
   fs.createReadStream(APP_APK).pipe(res);
