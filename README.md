@@ -69,3 +69,11 @@ public/app.js      منطق الواجهة والاتصال اللحظي
 test/e2e.js        اختبار شامل (مستخدمين، عامة، خاصة، مجموعة، قناة، حالة، استمرارية)
 Dockerfile         للنشر على Railway
 ```
+
+## تحميل تطبيق الأندرويد
+
+الملف بيتقدم من السيرفر نفسه على المسار `/app.apk`، ومكانه في فوليوم البيانات (`DATA_DIR/app.apk`) مش في الريبو، فبيفضل موجود بعد كل نشر.
+
+- الرابط: <https://arab-chat.song-dev.my.id/app.apk>
+- النوع: `application/vnd.android.package-archive`
+- اسم التحميل: `arabchat-2.1.0.apk`
