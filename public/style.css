@@ -6,35 +6,35 @@
 :root {
   --font: "Cairo", "Segoe UI", Tahoma, "Noto Naskh Arabic", Arial, sans-serif;
 
-  --ink: #0c1c20;
-  --ink-2: #35474d;
-  --muted: #6c8087;
-  --muted-2: #94a4aa;
+  --ink: #101820;
+  --ink-2: #3b464f;
+  --muted: #6b7680;
+  --muted-2: #9aa3ab;
 
   --surface: #ffffff;
-  --surface-2: #f6faf9;
-  --surface-3: #eaf2f0;
-  --bg: #eef3f2;
-  --bg-chat: #f2f6f5;
-  --line: #e6ecee;
-  --line-2: #eef2f3;
+  --surface-2: #f6f7f8;
+  --surface-3: #eceef0;
+  --bg: #ffffff;
+  --bg-chat: #ffffff;
+  --line: #ebedef;
+  --line-2: #f2f4f5;
 
   --accent: #0e7c6b;
   --accent-2: #12a08a;
   --accent-deep: #0a5f53;
   --accent-text: #08564b;
-  --accent-soft: #e6f4f1;
+  --accent-soft: #f1f3f4;
 
-  --header-bg: rgba(255, 255, 255, .92);
-  --nav-bg: rgba(255, 255, 255, .95);
+  --header-bg: rgba(255, 255, 255, .94);
+  --nav-bg: rgba(255, 255, 255, .96);
   --bubble-in-bg: #ffffff;
-  --bubble-in-line: #e6ecee;
-  --bubble-out-a: #149e88;
-  --bubble-out-b: #0a6f60;
-  --chat-glow: #e7f4f0;
-  --auth-glow-1: #e4f4ef;
-  --auth-glow-2: #e8eff7;
-  --auth-bottom: #f5faf9;
+  --bubble-in-line: #e9ebee;
+  --bubble-out-a: #0e7c6b;
+  --bubble-out-b: #0e7c6b;
+  --chat-glow: #ffffff;
+  --auth-glow-1: #ffffff;
+  --auth-glow-2: #ffffff;
+  --auth-bottom: #ffffff;
   --ring: #dfe7e9;
   --danger: #c84040;
   --danger-soft: #fdecec;
@@ -263,14 +263,14 @@ html[data-theme="dark"] .i-moon { display: none; }
   font-size: 15px;
   font-weight: 700;
   border-radius: 50%;
-  background: hsl(var(--av-h, 172) 52% 93%);
-  color: hsl(var(--av-h, 172) 46% 29%);
-  box-shadow: inset 0 0 0 1px hsl(var(--av-h, 172) 40% 88%);
+  background: hsl(var(--av-h, 172) 16% 95%);
+  color: hsl(var(--av-h, 172) 22% 30%);
+  box-shadow: inset 0 0 0 1px hsl(var(--av-h, 172) 14% 89%);
 }
 html[data-theme="dark"] .avatar {
-  background: hsl(var(--av-h, 172) 34% 22%);
-  color: hsl(var(--av-h, 172) 62% 78%);
-  box-shadow: inset 0 0 0 1px hsl(var(--av-h, 172) 30% 30%);
+  background: hsl(var(--av-h, 172) 14% 22%);
+  color: hsl(var(--av-h, 172) 34% 76%);
+  box-shadow: inset 0 0 0 1px hsl(var(--av-h, 172) 12% 30%);
 }
 
 /* ============================================================
@@ -414,14 +414,13 @@ html[data-theme="dark"] .avatar {
 }
 
 .view-title {
-  display: flex;
-  align-items: baseline;
-  gap: 10px;
-  padding: 16px 18px 4px;
+  display: block;
+  padding: 18px 18px 6px;
   font-size: 20px;
   font-weight: 800;
+  line-height: 1.25;
 }
-.hint { font-size: 12px; font-weight: 500; color: var(--muted-2); }
+.hint { display: block; margin-top: 2px; font-size: 12px; font-weight: 500; color: var(--muted-2); }
 
 /* ============================================================
    قائمة المحادثات
@@ -454,19 +453,18 @@ html[data-theme="dark"] .avatar {
   display: flex;
   align-items: center;
   gap: 7px;
-  padding: 16px 18px 6px;
+  padding: 14px 18px 6px;
   font-size: 11.5px;
   font-weight: 700;
-  color: var(--muted-2);
-  letter-spacing: .3px;
+  color: var(--muted);
+  letter-spacing: .2px;
 }
 .section-label::before {
   content: "";
-  width: 5px;
-  height: 5px;
+  width: 4px;
+  height: 4px;
   border-radius: 50%;
-  background: var(--accent-2);
-  opacity: .7;
+  background: var(--muted-2);
 }
 
 .chat-row {
@@ -474,16 +472,16 @@ html[data-theme="dark"] .avatar {
   align-items: center;
   gap: 12px;
   width: 100%;
-  padding: 10px 14px;
+  padding: 10px 16px;
   text-align: start;
-  border-radius: 16px;
+  border-radius: 0;
   box-shadow: inset 0 -1px 0 var(--line-2);
   transition: background .16s var(--ease), transform .12s var(--ease);
   animation: row-in .3s var(--ease) both;
 }
 .chat-row:hover { background: var(--surface-2); }
 .chat-row:active { background: var(--surface-3); transform: scale(.995); }
-.chat-row .avatar { width: 52px; height: 52px; font-size: 18px; }
+.chat-row .avatar { width: 46px; height: 46px; font-size: 16px; }
 
 .chat-row-body { flex: 1; min-width: 0; }
 .chat-row-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
@@ -515,8 +513,8 @@ html[data-theme="dark"] .avatar {
   font-weight: 800;
   color: #fff;
   border-radius: 999px;
-  background: linear-gradient(135deg, var(--accent-2), var(--accent));
-  box-shadow: 0 6px 12px rgba(14, 124, 107, .28);
+  background: var(--accent);
+  box-shadow: none;
   animation: pop .24s var(--ease) both;
 }
 
@@ -530,13 +528,13 @@ html[data-theme="dark"] .avatar {
   place-items: center;
   color: #fff;
   border-radius: 20px;
-  background: linear-gradient(140deg, var(--accent-2), var(--accent-deep));
-  box-shadow: 0 16px 30px rgba(10, 95, 83, .34);
+  background: var(--accent);
+  box-shadow: 0 14px 26px rgba(14, 124, 107, .26);
   transition: transform .16s var(--ease), box-shadow .2s var(--ease);
   z-index: 4;
 }
 .fab svg { width: 24px; height: 24px; }
-.fab:hover { transform: translateY(-2px); box-shadow: 0 20px 34px rgba(10, 95, 83, .38); }
+.fab:hover { transform: translateY(-2px); box-shadow: 0 18px 30px rgba(14, 124, 107, .3); }
 .fab:active { transform: scale(.94); }
 
 /* ============================================================
@@ -607,22 +605,9 @@ html[data-theme="dark"] .avatar {
   box-shadow: 0 10px 22px rgba(10, 111, 96, .22);
 }
 
-/* الديل الصغير */
-.bubble.first::after {
-  content: "";
-  position: absolute;
-  bottom: -1px;
-  width: 9px;
-  height: 13px;
-  background: inherit;
-  clip-path: polygon(0 0, 100% 100%, 0 100%);
-}
-.bubble.first:not(.mine)::after { inset-inline-start: -7px; }
-.bubble.mine.first::after {
-  inset-inline-end: -7px;
-  background: var(--bubble-out-b);
-  clip-path: polygon(100% 0, 100% 100%, 0 100%);
-}
+/* زوايا البداية/النهاية بدل الديل */
+.bubble.first { border-end-start-radius: 7px; }
+.bubble.mine.first { border-end-start-radius: 18px; border-end-end-radius: 7px; }
 
 .bubble.last { margin-bottom: 6px; }
 
