@@ -565,7 +565,7 @@ app.get('/app.apk', function (req, res) {
   res.setHeader('Content-Type', 'application/vnd.android.package-archive');
   res.setHeader('Content-Disposition', 'attachment; filename="arabchat-2.2.0.apk"');
   res.setHeader('Content-Length', String(size));
-  res.setHeader('Cache-Control', 'public, max-age=600');
+  res.setHeader('Cache-Control', 'no-store');
   fs.createReadStream(APP_APK).pipe(res);
 });
 
