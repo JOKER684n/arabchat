@@ -62,6 +62,7 @@ db.exec(`
     dm_user_id INTEGER REFERENCES users(id),
     sender_id INTEGER NOT NULL REFERENCES users(id),
     body TEXT NOT NULL,
+    image TEXT,
     created_at TEXT NOT NULL
   );
   CREATE TABLE IF NOT EXISTS statuses (
@@ -83,6 +84,10 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_statuses_user ON statuses (user_id, id);
 `);
 
+/* ترقية قاعدة بيانات قديمة: عمود الصورة في الرسايل */
+const messageColumns = db.prepare('PRAGMA table_info(messages)').all().map(function (col) { return col.name; });
+if (messageColumns.indexOf('image') === -1) db.exec('ALTER TABLE messages ADD COLUMN image TEXT');
+
 const q = {
   insertUser: db.prepare('INSERT INTO users (username, username_lower, password_hash, created_at) VALUES (?, ?, ?, ?)'),
   userByName: db.prepare('SELECT * FROM users WHERE username_lower = ?'),
@@ -99,12 +104,16 @@ const q = {
   discoverConversations: db.prepare(`SELECT c.* FROM conversations c
       WHERE NOT EXISTS (SELECT 1 FROM members m WHERE m.conversation_id = c.id AND m.user_id = ?)
       ORDER BY c.id DESC`),
-  insertMessage: db.prepare('INSERT INTO messages (scope, conversation_id, dm_user_id, sender_id, body, created_at) VALUES (?, ?, ?, ?, ?, ?)'),
+  insertMessage: db.prepare('INSERT INTO messages (scope, conversation_id, dm_user_id, sender_id, body, image, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'),
   messageById: db.prepare('SELECT * FROM messages WHERE id = ?'),
   publicMessages: db.prepare("SELECT * FROM messages WHERE scope = 'public' AND id > ? ORDER BY id ASC LIMIT ?"),
   convMessages: db.prepare("SELECT * FROM messages WHERE scope = ? AND conversation_id = ? AND id > ? ORDER BY id ASC LIMIT ?"),
   dmMessages: db.prepare(`SELECT * FROM messages WHERE scope = 'dm' AND id > ?
       AND ((sender_id = ? AND dm_user_id = ?) OR (sender_id = ? AND dm_user_id = ?)) ORDER BY id ASC LIMIT ?`),
+  publicLatest: db.prepare("SELECT * FROM messages WHERE scope = 'public' ORDER BY id DESC LIMIT ?"),
+  convLatest: db.prepare('SELECT * FROM messages WHERE scope = ? AND conversation_id = ? ORDER BY id DESC LIMIT ?'),
+  dmLatest: db.prepare(`SELECT * FROM messages WHERE scope = 'dm'
+      AND ((sender_id = ? AND dm_user_id = ?) OR (sender_id = ? AND dm_user_id = ?)) ORDER BY id DESC LIMIT ?`),
   insertStatus: db.prepare('INSERT INTO statuses (user_id, body, image, created_at) VALUES (?, ?, ?, ?)'),
   statusById: db.prepare('SELECT * FROM statuses WHERE id = ?'),
   activeStatuses: db.prepare('SELECT * FROM statuses WHERE created_at > ? ORDER BY id ASC'),
@@ -209,9 +218,10 @@ function cleanText(value, max) {
   return String(value == null ? '' : value).trim().slice(0, max);
 }
 
-function validateBody(body) {
-  if (typeof body !== 'string' || !body.trim()) return 'الرسالة فاضية';
-  if (body.trim().length > 2000) return 'الرسالة طويلة جداً (الحد 2000 حرف)';
+function validateBody(body, hasImage) {
+  const text = typeof body === 'string' ? body.trim() : '';
+  if (!text && !hasImage) return 'الرسالة فاضية';
+  if (text.length > 2000) return 'الرسالة طويلة جداً (الحد 2000 حرف)';
   return null;
 }
 
@@ -230,6 +240,7 @@ function serializeMessage(row) {
     conversationId: row.conversation_id,
     dmUserId: row.dm_user_id,
     body: row.body,
+    image: row.image || null,
     created_at: row.created_at,
     from: sender ? { id: sender.id, username: sender.username } : { id: row.sender_id, username: '؟' }
   };
@@ -358,9 +369,9 @@ function canPost(userId, scope, id) {
   return { error: 'نوع الرسالة غلط' };
 }
 
-function saveMessage(userId, scope, target, body) {
+function saveMessage(userId, scope, target, body, image) {
   const now = new Date().toISOString();
-  const info = q.insertMessage.run(scope, target.conversationId || null, target.dmUserId || null, userId, body, now);
+  const info = q.insertMessage.run(scope, target.conversationId || null, target.dmUserId || null, userId, body, image || null, now);
   return serializeMessage(q.messageById.get(Number(info.lastInsertRowid)));
 }
 
@@ -369,6 +380,21 @@ function roomsFor(message) {
   if (message.scope === 'dm') return ['u:' + message.from.id, 'u:' + message.dmUserId];
   return ['c:' + message.conversationId];
 }
+
+app.get('/api/overview', requireUser, (req, res) => {
+  const last = {};
+  const pub = q.publicLatest.get(1);
+  if (pub) last.public = serializeMessage(pub);
+  q.myConversations.all(req.user.id).forEach(function (conv) {
+    const row = q.convLatest.get(conv.type, conv.id, 1);
+    if (row) last[conv.type + ':' + conv.id] = serializeMessage(row);
+  });
+  q.listUsers.all(req.user.id).forEach(function (user) {
+    const row = q.dmLatest.get(req.user.id, user.id, user.id, req.user.id, 1);
+    if (row) last['dm:' + user.id] = serializeMessage(row);
+  });
+  res.json({ last: last });
+});
 
 app.get('/api/messages', requireUser, (req, res) => {
   const scope = String(req.query.scope || 'public');
@@ -392,11 +418,16 @@ app.get('/api/messages', requireUser, (req, res) => {
 
 app.post('/api/messages', requireUser, (req, res) => {
   const scope = String((req.body && req.body.scope) || 'public');
-  const error = validateBody(req.body && req.body.body);
+  let image = null;
+  if (req.body && req.body.image) {
+    image = saveImageDataUrl(req.body.image);
+    if (!image) return res.status(400).json({ error: 'الصورة غير مدعومة أو كبيرة (الحد 4 ميجا)' });
+  }
+  const error = validateBody(req.body && req.body.body, !!image);
   if (error) return res.status(400).json({ error });
   const check = canPost(req.user.id, scope, req.body && req.body.id);
   if (check.error) return res.status(403).json({ error: check.error });
-  const message = saveMessage(req.user.id, scope, check, String(req.body.body).trim());
+  const message = saveMessage(req.user.id, scope, check, String((req.body && req.body.body) || '').trim(), image);
   roomsFor(message).forEach(function (room) { io.to(room).emit('message:new', message); });
   res.json({ message });
 });
@@ -483,13 +514,38 @@ io.on('connection', function (socket) {
   socket.on('message:send', function (payload, ack) {
     if (typeof ack !== 'function') ack = function () {};
     const scope = String((payload && payload.scope) || 'public');
-    const error = validateBody(payload && payload.body);
+    let image = null;
+    if (payload && payload.image) {
+      image = saveImageDataUrl(payload.image);
+      if (!image) return ack({ error: 'الصورة غير مدعومة أو كبيرة (الحد 4 ميجا)' });
+    }
+    const error = validateBody(payload && payload.body, !!image);
     if (error) return ack({ error });
     const check = canPost(socket.user.id, scope, payload && payload.id);
     if (check.error) return ack({ error: check.error });
-    const message = saveMessage(socket.user.id, scope, check, String(payload.body).trim());
+    const message = saveMessage(socket.user.id, scope, check, String((payload && payload.body) || '').trim(), image);
     roomsFor(message).forEach(function (room) { io.to(room).emit('message:new', message); });
     ack({ message });
+  });
+
+  socket.on('typing', function (payload) {
+    const scope = String((payload && payload.scope) || 'public');
+    const id = Number(payload && payload.id) || 0;
+    const from = { id: socket.user.id, username: socket.user.username };
+    if (scope === 'public') {
+      socket.to('public').emit('typing', { scope: 'public', from });
+      return;
+    }
+    if (scope === 'dm') {
+      const other = q.userById.get(id);
+      if (!other || other.id === socket.user.id) return;
+      io.to('u:' + other.id).emit('typing', { scope: 'dm', dmUserId: other.id, from });
+      return;
+    }
+    if (scope === 'group' || scope === 'channel') {
+      if (!q.memberRow.get(id, socket.user.id)) return;
+      socket.to('c:' + id).emit('typing', { scope: scope, conversationId: id, from: from });
+    }
   });
 
   socket.on('conversation:join', function (payload, ack) {

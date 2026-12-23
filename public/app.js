@@ -30,6 +30,296 @@
   var messagesBox = el('messages');
   var toastEl = el('toast');
 
+  /* ======================= اللغة ======================= */
+  var STRINGS = {
+    ar: {
+      app_name: 'دردشة عربية',
+      tagline: 'كلام بسيط… وسريع',
+      auth_login_sub: 'سجل دخولك وابدأ الكلام',
+      auth_register_sub: 'اعمل حساب جديد في ثانية',
+      username: 'اسم المستخدم',
+      username_ph: 'مثال: يوسف',
+      password: 'كلمة السر',
+      password_ph: '6 أحرف على الأقل',
+      sign_in: 'دخول',
+      create_account: 'إنشاء الحساب',
+      to_register: 'معنديش حساب — اعمل حساب جديد',
+      to_login: 'عندي حساب بالفعل — سجل دخول',
+      search_ph: 'دوّر على محادثة أو حد…',
+      new_chat: 'محادثة جديدة',
+      logout: 'خروج',
+      back: 'رجوع',
+      msg_ph: 'اكتب رسالة…',
+      send: 'إرسال',
+      attach: 'إرفاق صورة',
+      typing: 'بيكتب…',
+      typing_named: '{name} بيكتب…',
+      statuses: 'الحالات',
+      statuses_hint: 'تختفي بعد 24 ساعة',
+      new_status: 'حالة جديدة',
+      new: 'جديد',
+      nav_chats: 'المحادثات',
+      nav_statuses: 'الحالات',
+      nav_new: 'جديد',
+      group_new: 'مجموعة جديدة',
+      group_name_ph: 'اسم المجموعة',
+      group_create: 'إنشاء المجموعة',
+      channel_new: 'قناة جديدة',
+      channel_note: 'القناة للنشر بس: صاحبها اللي بيكتب والباقي بيقرأ.',
+      channel_name_ph: 'اسم القناة',
+      channel_create: 'إنشاء القناة',
+      discover: 'اكتشف',
+      close: 'إغلاق',
+      prev: 'السابق',
+      next: 'التالي',
+      status_write_ph: 'اكتب حاجة…',
+      cancel: 'إلغاء',
+      post: 'نشر',
+      sec_public: 'عام',
+      sec_groups: 'المجموعات',
+      sec_channels: 'القنوات',
+      sec_dms: 'محادثات خاصة',
+      public_room: 'العامة',
+      public_room_all: 'الغرفة العامة — كل الناس',
+      dm: 'محادثة خاصة',
+      members_1: 'عضو واحد',
+      members_n: '{n} أعضاء',
+      channel_subs_1: 'قناة — مشترك واحد',
+      channel_subs_n: 'قناة — {n} مشترك',
+      you_prefix: 'انت: ',
+      photo: 'صورة',
+      no_search_results: 'مفيش نتايج للبحث ده',
+      no_messages: 'مفيش رسايل لسه.\nابدأ انت بأول رسالة.',
+      your_channel: 'قناتك — انت اللي بتنشر',
+      channel_readonly: 'قناة — قراءة فقط',
+      my_status: 'حالتي',
+      tap_add_status: 'اضغط لإضافة حالة',
+      statuses_edit_1: 'حالة واحدة — اضغط للتعديل',
+      statuses_edit_n: '{n} حالة — اضغط للتعديل',
+      statuses_count_1: 'حالة واحدة',
+      statuses_count_n: '{n} حالة',
+      recent_updates: 'حالات حديثة',
+      no_statuses: 'مفيش حالات من حد تاني دلوقتي.\nالحالات بتختفي لوحدها بعد 24 ساعة.',
+      no_other_users: 'مفيش مستخدمين تانيين لسه.',
+      no_discover: 'مفيش مجموعات أو قنوات تانية دلوقتي.',
+      follow: 'متابعة',
+      join: 'انضمام',
+      group_word: 'مجموعة',
+      channel_word: 'قناة',
+      done: 'تم',
+      need_group_name: 'اكتب اسم للمجموعة',
+      group_created: 'اتعملت المجموعة',
+      need_channel_name: 'اكتب اسم للقناة',
+      channel_created: 'اتعملت القناة',
+      image_unreadable: 'الصورة مش مقروءة',
+      need_text_or_photo: 'اكتب نص أو اختار صورة',
+      status_posted: 'نشرت الحالة',
+      pick_photo: 'اختار صورة',
+      err_generic: 'حصل خطأ، جرب تاني',
+      photo_alt: 'صورة',
+      status_alt: 'حالة'
+    },
+    en: {
+      app_name: 'Arab Chat',
+      tagline: 'Simple. Fast. Yours.',
+      auth_login_sub: 'Sign in and start talking',
+      auth_register_sub: 'Create your account in seconds',
+      username: 'Username',
+      username_ph: 'e.g. Yousef',
+      password: 'Password',
+      password_ph: 'At least 6 characters',
+      sign_in: 'Sign in',
+      create_account: 'Create account',
+      to_register: 'No account? Create one',
+      to_login: 'Already have an account? Sign in',
+      search_ph: 'Search chats or people…',
+      new_chat: 'New chat',
+      logout: 'Log out',
+      back: 'Back',
+      msg_ph: 'Type a message…',
+      send: 'Send',
+      attach: 'Attach a photo',
+      typing: 'typing…',
+      typing_named: '{name} is typing…',
+      statuses: 'Statuses',
+      statuses_hint: 'Disappear after 24 hours',
+      new_status: 'New status',
+      new: 'New',
+      nav_chats: 'Chats',
+      nav_statuses: 'Statuses',
+      nav_new: 'New',
+      group_new: 'New group',
+      group_name_ph: 'Group name',
+      group_create: 'Create group',
+      channel_new: 'New channel',
+      channel_note: 'Channels are broadcast-only: the owner posts, everyone else reads.',
+      channel_name_ph: 'Channel name',
+      channel_create: 'Create channel',
+      discover: 'Discover',
+      close: 'Close',
+      prev: 'Previous',
+      next: 'Next',
+      status_write_ph: 'Write something…',
+      cancel: 'Cancel',
+      post: 'Post',
+      sec_public: 'Public',
+      sec_groups: 'Groups',
+      sec_channels: 'Channels',
+      sec_dms: 'Direct messages',
+      public_room: 'Public room',
+      public_room_all: 'Public room — everyone',
+      dm: 'Direct message',
+      members_1: '1 member',
+      members_n: '{n} members',
+      channel_subs_1: 'Channel — 1 subscriber',
+      channel_subs_n: 'Channel — {n} subscribers',
+      you_prefix: 'You: ',
+      photo: 'Photo',
+      no_search_results: 'No results for that search',
+      no_messages: 'No messages yet.\nStart the conversation.',
+      your_channel: 'Your channel — you can post',
+      channel_readonly: 'Channel — read only',
+      my_status: 'My status',
+      tap_add_status: 'Tap to add a status',
+      statuses_edit_1: '1 status — tap to edit',
+      statuses_edit_n: '{n} statuses — tap to edit',
+      statuses_count_1: '1 status',
+      statuses_count_n: '{n} statuses',
+      recent_updates: 'Recent updates',
+      no_statuses: 'No updates from anyone yet.\nStatuses disappear after 24 hours.',
+      no_other_users: 'No other users yet.',
+      no_discover: 'No other groups or channels yet.',
+      follow: 'Follow',
+      join: 'Join',
+      group_word: 'group',
+      channel_word: 'channel',
+      done: 'Done',
+      need_group_name: 'Write a group name',
+      group_created: 'Group created',
+      need_channel_name: 'Write a channel name',
+      channel_created: 'Channel created',
+      image_unreadable: 'Could not read that image',
+      need_text_or_photo: 'Write something or pick a photo',
+      status_posted: 'Status posted',
+      pick_photo: 'Pick a photo',
+      err_generic: 'Something went wrong, try again',
+      photo_alt: 'Photo',
+      status_alt: 'Status'
+    }
+  };
+
+  /* رسايل السيرفر بالعربي — ترجمة للإنجليزي */
+  var SERVER_EN = {
+    'اسم المستخدم أو كلمة السر غلط': 'Wrong username or password',
+    'الاسم ده محجوز، جرب اسم تاني': 'That username is taken, try another',
+    'اكتب اسم المستخدم وكلمة السر': 'Enter a username and password',
+    'اسم المستخدم لازم يكون من 2 إلى 24 حرف': 'Username must be 2 to 24 characters',
+    'اسم المستخدم يقبل حروف وأرقام و _ . - فقط': 'Username can use letters, numbers, _ . - only',
+    'كلمة السر لازم تكون 6 أحرف على الأقل': 'Password must be at least 6 characters',
+    'الرسالة فاضية': 'The message is empty',
+    'الرسالة طويلة جداً (الحد 2000 حرف)': 'Message is too long (2000 characters max)',
+    'لازم تسجل الدخول الأول': 'Please sign in first',
+    'المستخدم مش موجود': 'User not found',
+    'مش ممكن تبعت لنفسك': 'You cannot message yourself',
+    'المحادثة مش موجودة': 'Conversation not found',
+    'نوع المحادثة غلط': 'Wrong conversation type',
+    'انت مش عضو هنا': 'You are not a member here',
+    'القناة دي للقراءة بس، صاحبها اللي بينشر': 'This channel is read-only, only the owner posts',
+    'نوع الرسالة غلط': 'Wrong message type',
+    'اكتب اسم للمجموعة (حرفين على الأقل)': 'Write a group name (2 characters minimum)',
+    'اكتب اسم للقناة (حرفين على الأقل)': 'Write a channel name (2 characters minimum)',
+    'المجموعة أو القناة مش موجودة': 'Group or channel not found',
+    'مش موجود': 'Not found',
+    'الحالة مش موجودة': 'Status not found',
+    'الصورة غير مدعومة أو كبيرة (الحد 4 ميجا)': 'Image not supported or too large (4 MB max)',
+    'اكتب نص أو اختار صورة للحالة': 'Write something or pick a photo for your status'
+  };
+
+  var LANG = 'ar';
+  var THEME = 'light';
+  try {
+    LANG = localStorage.getItem('lang') === 'en' ? 'en' : 'ar';
+    var savedTheme = localStorage.getItem('theme');
+    if (savedTheme === 'dark' || savedTheme === 'light') THEME = savedTheme;
+    else if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) THEME = 'dark';
+  } catch (e) {}
+
+  function t(name, vars) {
+    var table = STRINGS[LANG] || STRINGS.ar;
+    var text = table[name] != null ? table[name] : (STRINGS.ar[name] != null ? STRINGS.ar[name] : name);
+    if (vars) {
+      Object.keys(vars).forEach(function (k) { text = text.replace('{' + k + '}', vars[k]); });
+    }
+    return text;
+  }
+
+  function countKey(base, n) { return n === 1 ? base + '_1' : base + '_n'; }
+
+  function serverText(message) {
+    if (!message) return t('err_generic');
+    if (LANG === 'ar') return message;
+    return SERVER_EN[message] || message;
+  }
+
+  function applyTheme() {
+    document.documentElement.setAttribute('data-theme', THEME);
+    var meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute('content', THEME === 'dark' ? '#0e1a1d' : '#0e7c6b');
+    try { localStorage.setItem('theme', THEME); } catch (e) {}
+  }
+
+  function applyLang() {
+    document.documentElement.lang = LANG;
+    document.documentElement.dir = LANG === 'ar' ? 'rtl' : 'ltr';
+    document.title = t('app_name');
+    try { localStorage.setItem('lang', LANG); } catch (e) {}
+
+    Array.prototype.forEach.call(document.querySelectorAll('[data-i18n]'), function (node) {
+      node.textContent = t(node.getAttribute('data-i18n'));
+    });
+    Array.prototype.forEach.call(document.querySelectorAll('[data-i18n-ph]'), function (node) {
+      node.placeholder = t(node.getAttribute('data-i18n-ph'));
+    });
+    Array.prototype.forEach.call(document.querySelectorAll('[data-i18n-title]'), function (node) {
+      var value = t(node.getAttribute('data-i18n-title'));
+      node.title = value;
+      node.setAttribute('aria-label', value);
+    });
+    Array.prototype.forEach.call(document.querySelectorAll('[data-lang-toggle]'), function (node) {
+      node.textContent = LANG === 'ar' ? 'EN' : 'ع';
+      node.title = LANG === 'ar' ? 'Switch to English' : 'التبديل للعربية';
+    });
+
+    setAuthMode(S.authMode);
+    el('typing-text').textContent = t('typing');
+
+    if (S.me) {
+      if (S.chat && S.chat.scope === 'public') S.chat.title = t('public_room');
+      renderChatList();
+      renderNew();
+      if (S.view === 'chat' && S.chat) {
+        el('chat-title').textContent = S.chat.title;
+        renderMessages();
+      }
+      if (S.view === 'status') renderStatusList();
+    }
+    if (S.viewer) paintViewer();
+  }
+
+  Array.prototype.forEach.call(document.querySelectorAll('[data-lang-toggle]'), function (btn) {
+    btn.addEventListener('click', function () {
+      LANG = LANG === 'ar' ? 'en' : 'ar';
+      applyLang();
+    });
+  });
+
+  Array.prototype.forEach.call(document.querySelectorAll('[data-theme-toggle]'), function (btn) {
+    btn.addEventListener('click', function () {
+      THEME = THEME === 'dark' ? 'light' : 'dark';
+      applyTheme();
+    });
+  });
+
   /* ======================= أدوات ======================= */
   function api(path, options) {
     options = options || {};
@@ -41,7 +331,7 @@
     }).then(function (res) {
       return res.json().catch(function () { return {}; }).then(function (data) {
         if (!res.ok) {
-          var err = new Error((data && data.error) || 'حصل خطأ، جرب تاني');
+          var err = new Error(serverText((data && data.error) || t('err_generic')));
           err.status = res.status;
           throw err;
         }
@@ -59,14 +349,28 @@
 
   function initial(name) { return name ? String(name).trim().charAt(0) : '؟'; }
 
+  /* لون الصورة الرمزية بيتحسب من الاسم */
+  function hueFor(name) {
+    var text = String(name || '');
+    var hash = 0;
+    for (var i = 0; i < text.length; i++) hash = (hash * 31 + text.charCodeAt(i)) % 360;
+    return hash;
+  }
+
+  function paintAvatar(node, name) {
+    if (!node) return;
+    node.style.setProperty('--av-h', String(hueFor(name)));
+  }
+
   function timeLabel(iso) {
     var d = new Date(iso);
     if (isNaN(d.getTime())) return '';
     var now = new Date();
     var sameDay = d.toDateString() === now.toDateString();
     try {
-      if (sameDay) return d.toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' });
-      return d.toLocaleDateString('ar-EG', { day: 'numeric', month: 'short' });
+      var locale = LANG === 'ar' ? 'ar-EG' : 'en-GB';
+      if (sameDay) return d.toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' });
+      return d.toLocaleDateString(locale, { day: 'numeric', month: 'short' });
     } catch (e) {
       return d.getHours() + ':' + String(d.getMinutes()).padStart(2, '0');
     }
@@ -76,6 +380,7 @@
     var node = document.createElement(tag);
     if (className) node.className = className;
     if (text != null) node.textContent = text;
+    if (className && className.indexOf('avatar') === 0 && text != null) paintAvatar(node, text);
     return node;
   }
 
@@ -83,9 +388,9 @@
   function setAuthMode(mode) {
     S.authMode = mode;
     var isLogin = mode === 'login';
-    el('auth-sub').textContent = isLogin ? 'سجل دخولك وابدأ الكلام' : 'اعمل حساب جديد في ثانية';
-    el('auth-submit').textContent = isLogin ? 'دخول' : 'إنشاء الحساب';
-    el('auth-toggle').textContent = isLogin ? 'معنديش حساب — اعمل حساب جديد' : 'عندي حساب بالفعل — سجل دخول';
+    el('auth-sub').textContent = isLogin ? t('auth_login_sub') : t('auth_register_sub');
+    el('auth-submit').textContent = isLogin ? t('sign_in') : t('create_account');
+    el('auth-toggle').textContent = isLogin ? t('to_register') : t('to_login');
     el('password').autocomplete = isLogin ? 'current-password' : 'new-password';
     el('auth-error').hidden = true;
   }
@@ -155,23 +460,23 @@
     var rows = [];
     rows.push({
       k: 'public', scope: 'public', id: null,
-      title: 'العامة', avatar: '👥',
-      sub: S.last.public ? previewText(S.last.public) : 'الغرفة العامة — كل الناس'
+      title: t('public_room'), avatar: 'ع',
+      sub: S.last.public ? previewText(S.last.public) : t('public_room_all')
     });
 
     S.groups.forEach(function (g) {
       rows.push({
         k: 'group:' + g.id, scope: 'group', id: g.id,
-        title: g.name, avatar: '👨‍👩‍👦',
-        sub: S.last['group:' + g.id] ? previewText(S.last['group:' + g.id]) : g.members.length + ' أعضاء'
+        title: g.name, avatar: initial(g.name),
+        sub: S.last['group:' + g.id] ? previewText(S.last['group:' + g.id]) : t(countKey('members', g.members.length), { n: g.members.length })
       });
     });
 
     S.channels.forEach(function (c) {
       rows.push({
         k: 'channel:' + c.id, scope: 'channel', id: c.id,
-        title: c.name, avatar: '📢',
-        sub: S.last['channel:' + c.id] ? previewText(S.last['channel:' + c.id]) : 'قناة — ' + c.members.length + ' مشترك'
+        title: c.name, avatar: initial(c.name),
+        sub: S.last['channel:' + c.id] ? previewText(S.last['channel:' + c.id]) : t(countKey('channel_subs', c.members.length), { n: c.members.length })
       });
     });
 
@@ -179,7 +484,7 @@
       rows.push({
         k: 'dm:' + u.id, scope: 'dm', id: u.id,
         title: u.username, avatar: initial(u.username),
-        sub: S.last['dm:' + u.id] ? previewText(S.last['dm:' + u.id]) : 'محادثة خاصة'
+        sub: S.last['dm:' + u.id] ? previewText(S.last['dm:' + u.id]) : t('dm')
       });
     });
 
@@ -191,8 +496,9 @@
   function previewText(msg) {
     var mine = S.me && msg.from && msg.from.id === S.me.id;
     var body = msg.body || '';
+    if (!body && msg.image) body = t('photo');
     if (body.length > 34) body = body.slice(0, 34) + '…';
-    return (mine ? 'انت: ' : '') + body;
+    return (mine ? t('you_prefix') : '') + body;
   }
 
   function renderChatList() {
@@ -201,13 +507,13 @@
     var rows = chatRows();
 
     if (!rows.length) {
-      box.appendChild(el2('div', 'empty-state', 'مفيش نتايج للبحث ده'));
+      box.appendChild(el2('div', 'empty-state', t('no_search_results')));
       return;
     }
 
     var lastSection = null;
     rows.forEach(function (row) {
-      var section = row.scope === 'public' ? 'عام' : row.scope === 'group' ? 'المجموعات' : row.scope === 'channel' ? 'القنوات' : 'محادثات خاصة';
+      var section = row.scope === 'public' ? t('sec_public') : row.scope === 'group' ? t('sec_groups') : row.scope === 'channel' ? t('sec_channels') : t('sec_dms');
       if (section !== lastSection) {
         box.appendChild(el2('div', 'section-label', section));
         lastSection = section;
@@ -253,7 +559,9 @@
     S.unread[chat.k] = 0;
     el('chat-title').textContent = chat.title;
     el('chat-avatar').textContent = chat.avatar || initial(chat.title);
+    paintAvatar(el('chat-avatar'), el('chat-avatar').textContent);
     el('chat-sub').textContent = '';
+    hideTyping();
     showView('chat');
     renderMessages();
     loadMessages(chat);
@@ -275,11 +583,36 @@
     if (!mine && (S.chat.scope === 'public' || S.chat.scope === 'group' || S.chat.scope === 'channel')) {
       node.appendChild(el2('span', 'author', msg.from.username));
     }
-    node.appendChild(el2('div', 'body', msg.body));
+    if (msg.image) {
+      var img = document.createElement('img');
+      img.className = 'bubble-img';
+      img.src = msg.image;
+      img.alt = t('photo_alt');
+      img.loading = 'lazy';
+      node.appendChild(img);
+    }
+    if (msg.body) node.appendChild(el2('div', 'body', msg.body));
     var meta = el2('div', 'meta');
     meta.appendChild(el2('span', null, timeLabel(msg.created_at)));
+    if (mine) meta.appendChild(el2('span', 'tick', '✓'));
     node.appendChild(meta);
     return node;
+  }
+
+  /* أول وآخر فقاعة في كل مجموعة رسايل */
+  function decorateBubbles() {
+    var nodes = messagesBox.children;
+    for (var i = 0; i < nodes.length; i++) {
+      var node = nodes[i];
+      if (!node.classList || !node.classList.contains('bubble')) continue;
+      var prev = nodes[i - 1];
+      var next = nodes[i + 1];
+      var mine = node.classList.contains('mine');
+      var samePrev = prev && prev.classList && prev.classList.contains('bubble') && prev.classList.contains('mine') === mine;
+      var sameNext = next && next.classList && next.classList.contains('bubble') && next.classList.contains('mine') === mine;
+      node.classList.toggle('first', !samePrev);
+      node.classList.toggle('last', !sameNext);
+    }
   }
 
   function renderMessages() {
@@ -294,20 +627,21 @@
     el('composer').hidden = !canPost;
 
     if (!list.length) {
-      messagesBox.appendChild(el2('div', 'empty-state', 'مفيش رسايل لسه.\nابدأ انت بأول رسالة.'));
+      messagesBox.appendChild(el2('div', 'empty-state', t('no_messages')));
     } else {
       list.forEach(function (msg) { messagesBox.appendChild(bubbleNode(msg)); });
     }
+    decorateBubbles();
 
     if (chat.scope === 'group') {
       var group = findGroup(chat.id);
-      if (group) el('chat-sub').textContent = group.members.length + ' أعضاء';
+      if (group) el('chat-sub').textContent = t(countKey('members', group.members.length), { n: group.members.length });
     } else if (isChannel) {
-      el('chat-sub').textContent = channel && channel.role === 'owner' ? 'قناتك — انت اللي بتنشر' : 'قناة — قراءة فقط';
+      el('chat-sub').textContent = channel && channel.role === 'owner' ? t('your_channel') : t('channel_readonly');
     } else if (chat.scope === 'public') {
-      el('chat-sub').textContent = 'الغرفة العامة';
+      el('chat-sub').textContent = t('public_room_all');
     } else {
-      el('chat-sub').textContent = 'محادثة خاصة';
+      el('chat-sub').textContent = t('dm');
     }
 
     messagesBox.scrollTop = messagesBox.scrollHeight;
@@ -345,6 +679,59 @@
     input.focus();
   });
 
+  /* مؤشر الكتابة */
+  var typingTimer = null;
+  var typingSentAt = 0;
+
+  function sendTyping() {
+    if (!S.chat || !S.socket || !S.socket.connected) return;
+    var now = Date.now();
+    if (now - typingSentAt < 2500) return;
+    typingSentAt = now;
+    S.socket.emit('typing', { scope: S.chat.scope, id: S.chat.id });
+  }
+
+  function showTyping(name) {
+    var box = el('typing');
+    if (!box) return;
+    el('typing-text').textContent = name ? t('typing_named', { name: name }) : t('typing');
+    box.hidden = false;
+    clearTimeout(typingTimer);
+    typingTimer = setTimeout(function () { box.hidden = true; }, 3200);
+  }
+
+  function hideTyping() {
+    clearTimeout(typingTimer);
+    var box = el('typing');
+    if (box) box.hidden = true;
+  }
+
+  el('message-input').addEventListener('input', sendTyping);
+
+  /* إرفاق صورة في المحادثة */
+  el('attach').addEventListener('click', function () { el('chat-image').click(); });
+
+  el('chat-image').addEventListener('change', function (event) {
+    var file = event.target.files && event.target.files[0];
+    event.target.value = '';
+    if (!file || !S.chat) return;
+    if (!/^image\//.test(file.type)) { toast(t('pick_photo')); return; }
+    var chat = S.chat;
+    resizeImage(file, function (dataUrl) {
+      if (!chat) return;
+      var payload = { scope: chat.scope, id: chat.id, body: '', image: dataUrl };
+      if (S.socket && S.socket.connected) {
+        S.socket.emit('message:send', payload, function (res) {
+          if (res && res.error) toast(res.error);
+        });
+      } else {
+        api('/api/messages', { method: 'POST', body: payload })
+          .then(function (data) { handleIncoming(data.message); })
+          .catch(function (err) { toast(err.message); });
+      }
+    });
+  });
+
   /* ======================= السوكيت ======================= */
   function messageKey(msg) {
     if (msg.scope === 'public') return 'public';
@@ -359,8 +746,10 @@
     S.last[k] = msg;
 
     if (S.chat && S.chat.k === k) {
+      hideTyping();
       if (S.view === 'chat') {
         messagesBox.appendChild(bubbleNode(msg));
+        decorateBubbles();
         messagesBox.scrollTop = messagesBox.scrollHeight;
       }
     } else {
@@ -375,6 +764,13 @@
     S.socket.on('message:new', handleIncoming);
     S.socket.on('status:new', function () {
       if (S.view === 'status') loadStatuses();
+    });
+    S.socket.on('typing', function (data) {
+      if (!data || !data.from || (S.me && data.from.id === S.me.id)) return;
+      if (!S.chat || S.view !== 'chat') return;
+      var k = messageKey({ scope: data.scope, conversationId: data.conversationId, dmUserId: data.dmUserId, from: data.from });
+      if (k !== S.chat.k) return;
+      showTyping(data.from.username);
     });
     S.socket.on('connect_error', function (err) {
       if (err && err.message === 'unauthorized') {
@@ -405,19 +801,19 @@
     mineRing.appendChild(el2('span', 'avatar', initial(S.me ? S.me.username : '؟')));
     mineRow.appendChild(mineRing);
     var mineInfo = el2('div', 'status-info');
-    mineInfo.appendChild(el2('div', 'status-name', 'حالتي'));
-    mineInfo.appendChild(el2('div', 'status-sub', mine ? mine.items.length + ' حالة — اضغط للتعديل' : 'اضغط لإضافة حالة'));
+    mineInfo.appendChild(el2('div', 'status-name', t('my_status')));
+    mineInfo.appendChild(el2('div', 'status-sub', mine ? t(countKey('statuses_edit', mine.items.length), { n: mine.items.length }) : t('tap_add_status')));
     mineRow.appendChild(mineInfo);
     mineRow.addEventListener('click', function () { openCompose(); });
     box.appendChild(mineRow);
 
     var others = S.statuses.filter(function (g) { return !S.me || g.user.id !== S.me.id; });
     if (!others.length) {
-      box.appendChild(el2('div', 'empty-state', 'مفيش حالات من حد تاني دلوقتي.\nالحالات بتختفي لوحدها بعد 24 ساعة.'));
+      box.appendChild(el2('div', 'empty-state', t('no_statuses')));
       return;
     }
 
-    box.appendChild(el2('div', 'section-label', 'حالات حديثة'));
+    box.appendChild(el2('div', 'section-label', t('recent_updates')));
     others.forEach(function (group, index) {
       var row = el2('button', 'status-row');
       row.type = 'button';
@@ -427,7 +823,7 @@
 
       var info = el2('div', 'status-info');
       info.appendChild(el2('div', 'status-name', group.user.username));
-      info.appendChild(el2('div', 'status-sub', group.items.length + ' حالة · ' + timeLabel(group.items[group.items.length - 1].created_at)));
+      info.appendChild(el2('div', 'status-sub', t(countKey('statuses_count', group.items.length), { n: group.items.length }) + ' · ' + timeLabel(group.items[group.items.length - 1].created_at)));
       row.appendChild(info);
 
       row.addEventListener('click', function () { openViewer(index, 0); });
@@ -453,10 +849,11 @@
 
     el('viewer-name').textContent = group.user.username;
     el('viewer-avatar').textContent = initial(group.user.username);
+    paintAvatar(el('viewer-avatar'), group.user.username);
 
     var bars = el('status-viewer').querySelectorAll('.viewer-bars i');
     Array.prototype.forEach.call(bars, function (bar, index) {
-      bar.className = index <= v.itemIndex ? 'on' : '';
+      bar.className = index < v.itemIndex ? 'on' : index === v.itemIndex ? 'on cur' : '';
     });
 
     var body = el('viewer-body');
@@ -464,7 +861,7 @@
     if (item.image) {
       var img = document.createElement('img');
       img.src = item.image;
-      img.alt = 'حالة';
+      img.alt = t('status_alt');
       body.appendChild(img);
       if (item.body) {
         var caption = el2('div', null, item.body);
@@ -522,6 +919,7 @@
   el('viewer-next').addEventListener('click', nextStatus);
   el('viewer-prev').addEventListener('click', prevStatus);
   el('viewer-close').addEventListener('click', closeViewer);
+  el('viewer-body').addEventListener('click', function () { nextStatus(); });
 
   /* ---- نشر حالة ---- */
   function openCompose() {
@@ -559,7 +957,7 @@
         canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
         done(canvas.toDataURL('image/jpeg', 0.82));
       };
-      img.onerror = function () { toast('الصورة مش مقروءة'); };
+      img.onerror = function () { toast(t('image_unreadable')); };
       img.src = reader.result;
     };
     reader.readAsDataURL(file);
@@ -567,13 +965,13 @@
 
   el('status-publish').addEventListener('click', function () {
     var body = el('status-text').value.trim();
-    if (!body && !S.pendingImage) { toast('اكتب نص أو اختار صورة'); return; }
+    if (!body && !S.pendingImage) { toast(t('need_text_or_photo')); return; }
     var button = el('status-publish');
     button.disabled = true;
     api('/api/statuses', { method: 'POST', body: { body: body, image: S.pendingImage } })
       .then(function () {
         el('status-compose').hidden = true;
-        toast('نشرت الحالة');
+        toast(t('status_posted'));
         loadStatuses();
         showView('status');
       })
@@ -586,7 +984,7 @@
     var members = el('group-members');
     members.textContent = '';
     if (!S.users.length) {
-      members.appendChild(el2('div', 'muted-small', 'مفيش مستخدمين تانيين لسه.'));
+      members.appendChild(el2('div', 'muted-small', t('no_other_users')));
     }
     S.users.forEach(function (user) {
       var label = el2('label', 'pick-item');
@@ -602,17 +1000,17 @@
     var discover = el('discover-list');
     discover.textContent = '';
     if (!S.discover.length) {
-      discover.appendChild(el2('div', 'muted-small', 'مفيش مجموعات أو قنوات تانية دلوقتي.'));
+      discover.appendChild(el2('div', 'muted-small', t('no_discover')));
     }
     S.discover.forEach(function (conv) {
       var row = el2('div', 'pick-item');
       row.appendChild(el2('span', 'avatar', conv.type === 'channel' ? '📢' : '👨‍👩‍👦'));
-      row.appendChild(el2('span', 'grow', conv.name + ' · ' + (conv.type === 'channel' ? 'قناة' : 'مجموعة')));
-      var join = el2('button', 'mini-btn', conv.type === 'channel' ? 'متابعة' : 'انضمام');
+      row.appendChild(el2('span', 'grow', conv.name + ' · ' + (conv.type === 'channel' ? t('channel_word') : t('group_word'))));
+      var join = el2('button', 'mini-btn', conv.type === 'channel' ? t('follow') : t('join'));
       join.type = 'button';
       join.addEventListener('click', function () {
         api('/api/conversations/' + conv.id + '/join', { method: 'POST' })
-          .then(function () { toast('تم'); return refreshConversations(); })
+          .then(function () { toast(t('done')); return refreshConversations(); })
           .catch(function (err) { toast(err.message); });
       });
       row.appendChild(join);
@@ -625,12 +1023,12 @@
     var name = el('group-name').value.trim();
     var ids = Array.prototype.slice.call(el('group-members').querySelectorAll('input[type=checkbox]:checked'))
       .map(function (input) { return Number(input.value); });
-    if (name.length < 2) { toast('اكتب اسم للمجموعة'); return; }
+    if (name.length < 2) { toast(t('need_group_name')); return; }
     api('/api/groups', { method: 'POST', body: { name: name, memberIds: ids } })
       .then(function (data) {
         el('group-name').value = '';
         return refreshConversations().then(function () {
-          toast('اتعملت المجموعة');
+          toast(t('group_created'));
           openChat({ scope: 'group', id: data.conversation.id, title: data.conversation.name, avatar: '👨‍👩‍👦' });
         });
       })
@@ -640,12 +1038,12 @@
   el('channel-form').addEventListener('submit', function (event) {
     event.preventDefault();
     var name = el('channel-name').value.trim();
-    if (name.length < 2) { toast('اكتب اسم للقناة'); return; }
+    if (name.length < 2) { toast(t('need_channel_name')); return; }
     api('/api/channels', { method: 'POST', body: { name: name } })
       .then(function (data) {
         el('channel-name').value = '';
         return refreshConversations().then(function () {
-          toast('اتعملت القناة');
+          toast(t('channel_created'));
           openChat({ scope: 'channel', id: data.conversation.id, title: data.conversation.name, avatar: '📢' });
         });
       })
@@ -661,7 +1059,17 @@
       S.discover = data.discover;
       renderChatList();
       renderNew();
+      return loadPreviews();
     });
+  }
+
+  /* آخر رسالة في كل محادثة — عشان القائمة تبان زي تطبيقات الشات */
+  function loadPreviews() {
+    return api('/api/overview').then(function (data) {
+      var last = (data && data.last) || {};
+      Object.keys(last).forEach(function (k) { S.last[k] = last[k]; });
+      if (S.view === 'chats') renderChatList();
+    }).catch(function () {});
   }
 
   function boot() {
@@ -669,10 +1077,14 @@
     appScreen.hidden = false;
     el('me-name').textContent = S.me.username;
     el('me-avatar').textContent = initial(S.me.username);
+    paintAvatar(el('me-avatar'), S.me.username);
     connectSocket();
     showView('chats');
     return refreshConversations().catch(function (err) { toast(err.message); });
   }
+
+  applyTheme();
+  applyLang();
 
   api('/api/me').then(function (data) {
     S.me = data.user;

@@ -1,6 +1,6 @@
 #!/bin/bash
 set -u
-cd /workspace/arabchat
+cd "$(dirname "$0")/.."
 echo "== install socket.io-client =="
 npm install --no-save --no-audit --no-fund socket.io-client 2>&1 | tail -2
 rm -rf data
