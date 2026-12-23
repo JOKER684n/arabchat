@@ -87,17 +87,23 @@ db.exec(`
 /* ترقية قاعدة بيانات قديمة: عمود الصورة في الرسايل */
 const messageColumns = db.prepare('PRAGMA table_info(messages)').all().map(function (col) { return col.name; });
 if (messageColumns.indexOf('image') === -1) db.exec('ALTER TABLE messages ADD COLUMN image TEXT');
+if (messageColumns.indexOf('reply_to') === -1) db.exec('ALTER TABLE messages ADD COLUMN reply_to INTEGER');
+if (messageColumns.indexOf('deleted') === -1) db.exec('ALTER TABLE messages ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0');
+const userColumns = db.prepare('PRAGMA table_info(users)').all().map(function (c) { return c.name; });
+if (userColumns.indexOf('avatar') === -1) db.exec('ALTER TABLE users ADD COLUMN avatar TEXT');
+const conversationColumns = db.prepare('PRAGMA table_info(conversations)').all().map(function (c) { return c.name; });
+if (conversationColumns.indexOf('avatar') === -1) db.exec('ALTER TABLE conversations ADD COLUMN avatar TEXT');
 
 const q = {
   insertUser: db.prepare('INSERT INTO users (username, username_lower, password_hash, created_at) VALUES (?, ?, ?, ?)'),
   userByName: db.prepare('SELECT * FROM users WHERE username_lower = ?'),
-  userById: db.prepare('SELECT id, username FROM users WHERE id = ?'),
-  listUsers: db.prepare('SELECT id, username FROM users WHERE id != ? ORDER BY username_lower'),
+  userById: db.prepare('SELECT id, username, avatar FROM users WHERE id = ?'),
+  listUsers: db.prepare('SELECT id, username, avatar FROM users WHERE id != ? ORDER BY username_lower'),
   insertConversation: db.prepare('INSERT INTO conversations (type, name, owner_id, created_at) VALUES (?, ?, ?, ?)'),
   conversationById: db.prepare('SELECT * FROM conversations WHERE id = ?'),
   addMember: db.prepare('INSERT OR IGNORE INTO members (conversation_id, user_id, role, created_at) VALUES (?, ?, ?, ?)'),
   memberRow: db.prepare('SELECT * FROM members WHERE conversation_id = ? AND user_id = ?'),
-  conversationMembers: db.prepare(`SELECT u.id, u.username, m.role FROM members m JOIN users u ON u.id = m.user_id
+  conversationMembers: db.prepare(`SELECT u.id, u.username, u.avatar, m.role FROM members m JOIN users u ON u.id = m.user_id
       WHERE m.conversation_id = ? ORDER BY m.role = 'owner' DESC, u.username_lower`),
   myConversations: db.prepare(`SELECT c.*, m.role FROM members m JOIN conversations c ON c.id = m.conversation_id
       WHERE m.user_id = ? ORDER BY c.id DESC`),
@@ -114,6 +120,15 @@ const q = {
   convLatest: db.prepare('SELECT * FROM messages WHERE scope = ? AND conversation_id = ? ORDER BY id DESC LIMIT ?'),
   dmLatest: db.prepare(`SELECT * FROM messages WHERE scope = 'dm'
       AND ((sender_id = ? AND dm_user_id = ?) OR (sender_id = ? AND dm_user_id = ?)) ORDER BY id DESC LIMIT ?`),
+  insertMessageReply: db.prepare('INSERT INTO messages (scope, conversation_id, dm_user_id, sender_id, body, image, created_at, reply_to) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'),
+  setUserName: db.prepare('UPDATE users SET username = ?, username_lower = ? WHERE id = ?'),
+  setUserAvatar: db.prepare('UPDATE users SET avatar = ? WHERE id = ?'),
+  setConversationName: db.prepare('UPDATE conversations SET name = ? WHERE id = ?'),
+  setConversationAvatar: db.prepare('UPDATE conversations SET avatar = ? WHERE id = ?'),
+  removeMember: db.prepare('DELETE FROM members WHERE conversation_id = ? AND user_id = ?'),
+  setMemberRole: db.prepare('UPDATE members SET role = ? WHERE conversation_id = ? AND user_id = ?'),
+  memberCount: db.prepare('SELECT COUNT(*) AS n FROM members WHERE conversation_id = ?'),
+  softDeleteMessage: db.prepare("UPDATE messages SET deleted = 1, body = '', image = NULL WHERE id = ?"),
   insertStatus: db.prepare('INSERT INTO statuses (user_id, body, image, created_at) VALUES (?, ?, ?, ?)'),
   statusById: db.prepare('SELECT * FROM statuses WHERE id = ?'),
   activeStatuses: db.prepare('SELECT * FROM statuses WHERE created_at > ? ORDER BY id ASC'),
@@ -232,6 +247,19 @@ function validateCredentials(username, password) {
   return null;
 }
 
+function replyView(id) {
+  const parent = q.messageById.get(Number(id));
+  if (!parent) return null;
+  const parentSender = q.userById.get(parent.sender_id);
+  return {
+    id: parent.id,
+    body: parent.deleted ? '' : parent.body,
+    image: parent.deleted ? null : (parent.image || null),
+    from: parentSender ? parentSender.username : '؟',
+    deleted: !!parent.deleted
+  };
+}
+
 function serializeMessage(row) {
   const sender = q.userById.get(row.sender_id);
   return {
@@ -242,7 +270,9 @@ function serializeMessage(row) {
     body: row.body,
     image: row.image || null,
     created_at: row.created_at,
-    from: sender ? { id: sender.id, username: sender.username } : { id: row.sender_id, username: '؟' }
+    from: sender ? { id: sender.id, username: sender.username, avatar: sender.avatar || null } : { id: row.sender_id, username: '؟' },
+    deleted: !!row.deleted,
+    replyTo: row.reply_to ? replyView(row.reply_to) : null
   };
 }
 
@@ -369,9 +399,11 @@ function canPost(userId, scope, id) {
   return { error: 'نوع الرسالة غلط' };
 }
 
-function saveMessage(userId, scope, target, body, image) {
+function saveMessage(userId, scope, target, body, image, replyTo) {
   const now = new Date().toISOString();
-  const info = q.insertMessage.run(scope, target.conversationId || null, target.dmUserId || null, userId, body, image || null, now);
+  const info = replyTo
+    ? q.insertMessageReply.run(scope, target.conversationId || null, target.dmUserId || null, userId, body, image || null, now, replyTo)
+    : q.insertMessage.run(scope, target.conversationId || null, target.dmUserId || null, userId, body, image || null, now);
   return serializeMessage(q.messageById.get(Number(info.lastInsertRowid)));
 }
 
@@ -427,9 +459,161 @@ app.post('/api/messages', requireUser, (req, res) => {
   if (error) return res.status(400).json({ error });
   const check = canPost(req.user.id, scope, req.body && req.body.id);
   if (check.error) return res.status(403).json({ error: check.error });
-  const message = saveMessage(req.user.id, scope, check, String((req.body && req.body.body) || '').trim(), image);
+  let replyTo = null;
+  const replyId = Number((req.body && req.body.reply_to_id) || 0) || 0;
+  if (replyId > 0) {
+    const parent = q.messageById.get(replyId);
+    if (parent && !parent.deleted && parent.scope === scope) {
+      const sameTarget = scope === 'public'
+        ? true
+        : (scope === 'dm' ? true : parent.conversation_id === (check.conversationId || 0));
+      if (sameTarget) replyTo = replyId;
+    }
+  }
+  const message = saveMessage(req.user.id, scope, check, String((req.body && req.body.body) || '').trim(), image, replyTo);
   roomsFor(message).forEach(function (room) { io.to(room).emit('message:new', message); });
   res.json({ message });
+});
+
+/* ---------------- الملف الشخصي ---------------- */
+app.patch('/api/me', requireUser, (req, res) => {
+  const body = req.body || {};
+  if (body.username != null) {
+    const username = cleanText(body.username, 24);
+    if (username.length < 2) return res.status(400).json({ error: 'الاسم قصير جداً' });
+    const lower = username.toLowerCase();
+    const existing = q.userByName.get(lower);
+    if (existing && existing.id !== req.user.id) return res.status(409).json({ error: 'الاسم ده محجوز، جرب اسم تاني' });
+    try {
+      q.setUserName.run(username, lower, req.user.id);
+    } catch (e) {
+      return res.status(409).json({ error: 'الاسم ده محجوز، جرب اسم تاني' });
+    }
+  }
+  if (body.avatar === null) {
+    q.setUserAvatar.run(null, req.user.id);
+  } else if (body.avatar) {
+    const saved = saveImageDataUrl(body.avatar);
+    if (!saved) return res.status(400).json({ error: 'الصورة غير مدعومة أو كبيرة (الحد 4 ميجا)' });
+    q.setUserAvatar.run(saved, req.user.id);
+  }
+  res.json({ user: q.userById.get(req.user.id) });
+});
+
+/* ---------------- إدارة المجموعات ---------------- */
+function membership(convId, userId) {
+  const conv = q.conversationById.get(convId);
+  if (!conv) return { error: 'المجموعة أو القناة مش موجودة', status: 404 };
+  const member = q.memberRow.get(conv.id, userId);
+  if (!member) return { error: 'انت مش عضو هنا', status: 403 };
+  return {
+    conv: conv,
+    member: member,
+    isOwner: member.role === 'owner',
+    canManage: member.role === 'owner' || member.role === 'admin'
+  };
+}
+
+function convResponse(convId, userId) {
+  const row = q.conversationById.get(convId);
+  const mine = q.memberRow.get(convId, userId);
+  row.role = mine ? mine.role : null;
+  return conversationView(row);
+}
+
+app.patch('/api/conversations/:id', requireUser, (req, res) => {
+  const m = membership(Number(req.params.id), req.user.id);
+  if (m.error) return res.status(m.status).json({ error: m.error });
+  if (!m.canManage) return res.status(403).json({ error: 'التعديل للمالك أو المشرف بس' });
+  const body = req.body || {};
+  if (body.name != null) {
+    const name = cleanText(body.name, 40);
+    if (name.length < 2) return res.status(400).json({ error: 'الاسم قصير جداً' });
+    q.setConversationName.run(name, m.conv.id);
+  }
+  if (body.avatar === null) {
+    q.setConversationAvatar.run(null, m.conv.id);
+  } else if (body.avatar) {
+    const saved = saveImageDataUrl(body.avatar);
+    if (!saved) return res.status(400).json({ error: 'الصورة غير مدعومة أو كبيرة (الحد 4 ميجا)' });
+    q.setConversationAvatar.run(saved, m.conv.id);
+  }
+  const view = convResponse(m.conv.id, req.user.id);
+  io.to('c:' + m.conv.id).emit('conversation:update', view);
+  res.json({ conversation: view });
+});
+
+app.post('/api/conversations/:id/members', requireUser, (req, res) => {
+  const m = membership(Number(req.params.id), req.user.id);
+  if (m.error) return res.status(m.status).json({ error: m.error });
+  if (!m.canManage) return res.status(403).json({ error: 'إضافة الأعضاء للمالك أو المشرف بس' });
+  const target = q.userById.get(Number((req.body || {}).userId));
+  if (!target) return res.status(404).json({ error: 'المستخدم مش موجود' });
+  if (q.memberRow.get(m.conv.id, target.id)) return res.status(409).json({ error: 'العضو ده موجود بالفعل' });
+  q.addMember.run(m.conv.id, target.id, m.conv.type === 'channel' ? 'reader' : 'member', new Date().toISOString());
+  const view = convResponse(m.conv.id, req.user.id);
+  io.to('c:' + m.conv.id).emit('conversation:update', view);
+  io.to('u:' + target.id).emit('conversation:added', view);
+  res.json({ conversation: view });
+});
+
+app.delete('/api/conversations/:id/members/:userId', requireUser, (req, res) => {
+  const convId = Number(req.params.id);
+  const targetId = Number(req.params.userId);
+  const m = membership(convId, req.user.id);
+  if (m.error) return res.status(m.status).json({ error: m.error });
+  const leaving = targetId === req.user.id;
+  if (!leaving && !m.canManage) return res.status(403).json({ error: 'الطرد للمالك أو المشرف بس' });
+  const target = q.memberRow.get(convId, targetId);
+  if (!target) return res.status(404).json({ error: 'العضو مش موجود' });
+  if (target.role === 'owner') {
+    if (!leaving) return res.status(403).json({ error: 'مش ممكن تطرد المالك' });
+    const others = q.conversationMembers.all(convId).filter(function (u) { return u.id !== req.user.id; });
+    if (others.length === 0) return res.status(400).json({ error: 'انت آخر عضو، مش ممكن تسيب المجموعة' });
+    q.setMemberRole.run('owner', convId, others[0].id);
+    db.prepare('UPDATE conversations SET owner_id = ? WHERE id = ?').run(others[0].id, convId);
+  }
+  q.removeMember.run(convId, targetId);
+  const view = convResponse(convId, req.user.id);
+  io.to('c:' + convId).emit('conversation:update', view);
+  io.to('u:' + targetId).emit('conversation:removed', { id: convId });
+  res.json({ ok: true, conversation: leaving ? null : view });
+});
+
+app.patch('/api/conversations/:id/members/:userId', requireUser, (req, res) => {
+  const m = membership(Number(req.params.id), req.user.id);
+  if (m.error) return res.status(m.status).json({ error: m.error });
+  if (!m.isOwner) return res.status(403).json({ error: 'تغيير الأدوار للمالك بس' });
+  const role = String((req.body || {}).role || '');
+  if (['member', 'admin', 'reader'].indexOf(role) === -1) return res.status(400).json({ error: 'الدور غير معروف' });
+  const targetId = Number(req.params.userId);
+  const target = q.memberRow.get(m.conv.id, targetId);
+  if (!target) return res.status(404).json({ error: 'العضو مش موجود' });
+  if (target.role === 'owner') return res.status(400).json({ error: 'مش ممكن تغير دور المالك' });
+  q.setMemberRole.run(role, m.conv.id, targetId);
+  const view = convResponse(m.conv.id, req.user.id);
+  io.to('c:' + m.conv.id).emit('conversation:update', view);
+  res.json({ conversation: view });
+});
+
+/* ---------------- حذف رسالة ---------------- */
+app.delete('/api/messages/:id', requireUser, (req, res) => {
+  const row = q.messageById.get(Number(req.params.id));
+  if (!row) return res.status(404).json({ error: 'الرسالة مش موجودة' });
+  let allowed = row.sender_id === req.user.id;
+  if (!allowed && (row.scope === 'group' || row.scope === 'channel') && row.conversation_id) {
+    const m = membership(row.conversation_id, req.user.id);
+    allowed = !m.error && m.canManage;
+  }
+  if (!allowed) return res.status(403).json({ error: 'مش مسموح تحذف الرسالة دي' });
+  q.softDeleteMessage.run(row.id);
+  const payload = { id: row.id, scope: row.scope, conversationId: row.conversation_id, dmUserId: row.dm_user_id, fromId: row.sender_id };
+  if (row.scope === 'public') io.to('public').emit('message:delete', payload);
+  else if (row.scope === 'dm') {
+    io.to('u:' + row.sender_id).emit('message:delete', payload);
+    if (row.dm_user_id) io.to('u:' + row.dm_user_id).emit('message:delete', payload);
+  } else io.to('c:' + row.conversation_id).emit('message:delete', payload);
+  res.json({ ok: true, id: row.id });
 });
 
 /* ---------------- الحالات (24 ساعة) ---------------- */
@@ -563,7 +747,7 @@ app.get('/app.apk', function (req, res) {
   if (!fs.existsSync(APP_APK)) return res.status(404).json({ error: 'ملف التطبيق مش موجود' });
   const size = fs.statSync(APP_APK).size;
   res.setHeader('Content-Type', 'application/vnd.android.package-archive');
-  res.setHeader('Content-Disposition', 'attachment; filename="arabchat-2.2.0.apk"');
+  res.setHeader('Content-Disposition', 'attachment; filename="arabchat-2.3.0.apk"');
   res.setHeader('Content-Length', String(size));
   res.setHeader('Cache-Control', 'no-store');
   fs.createReadStream(APP_APK).pipe(res);
