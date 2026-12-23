@@ -1,9 +1,11 @@
 /* دردشة عربية — service worker
  * بيخلي التطبيق يفتح من غير نت: بيكاش واجهة التطبيق (HTML/CSS/JS)
  * ويسيب الرسايل والبيانات للتطبيق نفسه (IndexedDB).
+ *
+ * كل حاجة بتيجي من الشبكة الأول (عشان التحديثات توصل)، والكاش هو الاحتياطي.
  */
 
-var VERSION = 'arabchat-v6';
+var VERSION = 'arabchat-v7';
 var SHELL = [
   '/',
   '/index.html',
@@ -73,20 +75,18 @@ self.addEventListener('fetch', function (event) {
     return;
   }
 
-  // ملفات التطبيق (نفس الأصل): من الكاش فوراً وبعدين تحديث في الخلفية
+  // ملفات التطبيق (نفس الأصل): شبكة الأول عشان أي تحديث يوصل، والكاش لو النت قطع
   if (url.origin === self.location.origin) {
     event.respondWith(
-      caches.match(request, { ignoreSearch: false }).then(function (cached) {
-        var network = fetch(request).then(function (response) {
-          putInCache(request, response);
-          return response;
-        }).catch(function () { return null; });
-        if (cached) {
-          event.waitUntil(network);
-          return cached;
-        }
-        return network.then(function (response) {
-          return response || new Response('', { status: 504, statusText: 'offline' });
+      fetch(request).then(function (response) {
+        if (response && response.ok) putInCache(request, response);
+        if (response && response.ok) return response;
+        return caches.match(request, { ignoreSearch: true }).then(function (cached) {
+          return cached || response;
+        });
+      }).catch(function () {
+        return caches.match(request, { ignoreSearch: true }).then(function (cached) {
+          return cached || new Response('', { status: 504, statusText: 'offline' });
         });
       })
     );
