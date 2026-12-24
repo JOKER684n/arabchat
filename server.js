@@ -93,6 +93,24 @@ const userColumns = db.prepare('PRAGMA table_info(users)').all().map(function (c
 if (userColumns.indexOf('avatar') === -1) db.exec('ALTER TABLE users ADD COLUMN avatar TEXT');
 const conversationColumns = db.prepare('PRAGMA table_info(conversations)').all().map(function (c) { return c.name; });
 if (conversationColumns.indexOf('avatar') === -1) db.exec('ALTER TABLE conversations ADD COLUMN avatar TEXT');
+if (userColumns.indexOf('last_seen') === -1) db.exec('ALTER TABLE users ADD COLUMN last_seen TEXT');
+if (messageColumns.indexOf('audio') === -1) db.exec('ALTER TABLE messages ADD COLUMN audio TEXT');
+db.exec(`
+  CREATE TABLE IF NOT EXISTS reactions (
+    message_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    emoji TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (message_id, user_id)
+  );
+  CREATE TABLE IF NOT EXISTS reads (
+    chat_key TEXT NOT NULL,
+    user_id INTEGER NOT NULL,
+    last_id INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (chat_key, user_id)
+  );
+`);
 
 const q = {
   insertUser: db.prepare('INSERT INTO users (username, username_lower, password_hash, created_at) VALUES (?, ?, ?, ?)'),
@@ -129,6 +147,14 @@ const q = {
   setMemberRole: db.prepare('UPDATE members SET role = ? WHERE conversation_id = ? AND user_id = ?'),
   memberCount: db.prepare('SELECT COUNT(*) AS n FROM members WHERE conversation_id = ?'),
   softDeleteMessage: db.prepare("UPDATE messages SET deleted = 1, body = '', image = NULL WHERE id = ?"),
+  setUserSeen: db.prepare('UPDATE users SET last_seen = ? WHERE id = ?'),
+  insertMessageAudio: db.prepare('INSERT INTO messages (scope, conversation_id, dm_user_id, sender_id, body, image, audio, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'),
+  insertMessageAudioReply: db.prepare('INSERT INTO messages (scope, conversation_id, dm_user_id, sender_id, body, image, audio, created_at, reply_to) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'),
+  setReaction: db.prepare('INSERT INTO reactions (message_id, user_id, emoji, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(message_id, user_id) DO UPDATE SET emoji = excluded.emoji'),
+  clearReaction: db.prepare('DELETE FROM reactions WHERE message_id = ? AND user_id = ?'),
+  messageReactions: db.prepare('SELECT r.emoji, r.user_id, u.username FROM reactions r JOIN users u ON u.id = r.user_id WHERE r.message_id = ?'),
+  upsertRead: db.prepare('INSERT INTO reads (chat_key, user_id, last_id, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(chat_key, user_id) DO UPDATE SET last_id = MAX(last_id, excluded.last_id), updated_at = excluded.updated_at'),
+  readsFor: db.prepare('SELECT chat_key, user_id, last_id FROM reads'),
   insertStatus: db.prepare('INSERT INTO statuses (user_id, body, image, created_at) VALUES (?, ?, ?, ?)'),
   statusById: db.prepare('SELECT * FROM statuses WHERE id = ?'),
   activeStatuses: db.prepare('SELECT * FROM statuses WHERE created_at > ? ORDER BY id ASC'),
@@ -222,10 +248,17 @@ function currentUser(req) {
   return q.userById.get(session.uid) || null;
 }
 
+const seenTouch = new Map();
 function requireUser(req, res, next) {
   const user = currentUser(req);
   if (!user) return res.status(401).json({ error: 'لازم تسجل الدخول الأول' });
   req.user = user;
+  const nowMs = Date.now();
+  const prev = seenTouch.get(user.id) || 0;
+  if (nowMs - prev > 60000) {
+    seenTouch.set(user.id, nowMs);
+    try { q.setUserSeen.run(new Date(nowMs).toISOString(), user.id); } catch (e) {}
+  }
   next();
 }
 
@@ -255,6 +288,7 @@ function replyView(id) {
     id: parent.id,
     body: parent.deleted ? '' : parent.body,
     image: parent.deleted ? null : (parent.image || null),
+    audio: parent.deleted ? null : (parent.audio || null),
     from: parentSender ? parentSender.username : '؟',
     deleted: !!parent.deleted
   };
@@ -271,8 +305,12 @@ function serializeMessage(row) {
     image: row.image || null,
     created_at: row.created_at,
     from: sender ? { id: sender.id, username: sender.username, avatar: sender.avatar || null } : { id: row.sender_id, username: '؟' },
+    audio: row.audio || null,
     deleted: !!row.deleted,
-    replyTo: row.reply_to ? replyView(row.reply_to) : null
+    replyTo: row.reply_to ? replyView(row.reply_to) : null,
+    reactions: q.messageReactions.all(row.id).map(function (r) {
+      return { emoji: r.emoji, userId: r.user_id, username: r.username };
+    })
   };
 }
 
@@ -399,12 +437,30 @@ function canPost(userId, scope, id) {
   return { error: 'نوع الرسالة غلط' };
 }
 
-function saveMessage(userId, scope, target, body, image, replyTo) {
+function saveMessage(userId, scope, target, body, image, replyTo, audio) {
   const now = new Date().toISOString();
-  const info = replyTo
-    ? q.insertMessageReply.run(scope, target.conversationId || null, target.dmUserId || null, userId, body, image || null, now, replyTo)
-    : q.insertMessage.run(scope, target.conversationId || null, target.dmUserId || null, userId, body, image || null, now);
+  let info;
+  if (audio) {
+    info = replyTo
+      ? q.insertMessageAudioReply.run(scope, target.conversationId || null, target.dmUserId || null, userId, body, image || null, audio, now, replyTo)
+      : q.insertMessageAudio.run(scope, target.conversationId || null, target.dmUserId || null, userId, body, image || null, audio, now);
+  } else if (replyTo) {
+    info = q.insertMessageReply.run(scope, target.conversationId || null, target.dmUserId || null, userId, body, image || null, now, replyTo);
+  } else {
+    info = q.insertMessage.run(scope, target.conversationId || null, target.dmUserId || null, userId, body, image || null, now);
+  }
   return serializeMessage(q.messageById.get(Number(info.lastInsertRowid)));
+}
+
+function saveAudioDataUrl(dataUrl) {
+  const match = /^data:audio\/(m4a|mp4|aac|mpeg|ogg|wav|webm);base64,([A-Za-z0-9+/=]+)$/.exec(String(dataUrl || ''));
+  if (!match) return null;
+  const ext = match[1] === 'mpeg' ? 'mp3' : (match[1] === 'mp4' ? 'm4a' : match[1]);
+  const buffer = Buffer.from(match[2], 'base64');
+  if (buffer.length > 8 * 1024 * 1024) return null;
+  const name = crypto.randomBytes(16).toString('hex') + '.' + ext;
+  fs.writeFileSync(path.join(UPLOAD_DIR, name), buffer);
+  return '/uploads/' + name;
 }
 
 function roomsFor(message) {
@@ -455,7 +511,12 @@ app.post('/api/messages', requireUser, (req, res) => {
     image = saveImageDataUrl(req.body.image);
     if (!image) return res.status(400).json({ error: 'الصورة غير مدعومة أو كبيرة (الحد 4 ميجا)' });
   }
-  const error = validateBody(req.body && req.body.body, !!image);
+  let audio = null;
+  if (req.body && req.body.audio) {
+    audio = saveAudioDataUrl(req.body.audio);
+    if (!audio) return res.status(400).json({ error: 'التسجيل الصوتي غير مدعوم أو كبير (الحد 8 ميجا)' });
+  }
+  const error = validateBody(req.body && req.body.body, !!image || !!audio);
   if (error) return res.status(400).json({ error });
   const check = canPost(req.user.id, scope, req.body && req.body.id);
   if (check.error) return res.status(403).json({ error: check.error });
@@ -470,7 +531,7 @@ app.post('/api/messages', requireUser, (req, res) => {
       if (sameTarget) replyTo = replyId;
     }
   }
-  const message = saveMessage(req.user.id, scope, check, String((req.body && req.body.body) || '').trim(), image, replyTo);
+  const message = saveMessage(req.user.id, scope, check, String((req.body && req.body.body) || '').trim(), image, replyTo, audio);
   roomsFor(message).forEach(function (room) { io.to(room).emit('message:new', message); });
   res.json({ message });
 });
@@ -616,6 +677,69 @@ app.delete('/api/messages/:id', requireUser, (req, res) => {
   res.json({ ok: true, id: row.id });
 });
 
+/* ---------------- القراءة والتقييمات ---------------- */
+app.post('/api/read', requireUser, (req, res) => {
+  const key = String((req.body || {}).key || '').slice(0, 64);
+  const lastId = Number((req.body || {}).lastId || 0) || 0;
+  if (!key) return res.status(400).json({ error: 'مفتاح المحادثة مطلوب' });
+  q.upsertRead.run(key, req.user.id, lastId, new Date().toISOString());
+  res.json({ ok: true });
+});
+
+app.get('/api/reads', requireUser, (req, res) => {
+  const out = {};
+  q.readsFor.all().forEach(function (row) {
+    if (!out[row.chat_key]) out[row.chat_key] = {};
+    out[row.chat_key][row.user_id] = row.last_id;
+  });
+  res.json({ reads: out });
+});
+
+app.post('/api/messages/:id/react', requireUser, (req, res) => {
+  const row = q.messageById.get(Number(req.params.id));
+  if (!row) return res.status(404).json({ error: 'الرسالة مش موجودة' });
+  const emoji = String((req.body || {}).emoji || '').slice(0, 8);
+  if (!emoji) {
+    q.clearReaction.run(row.id, req.user.id);
+  } else {
+    q.setReaction.run(row.id, req.user.id, emoji, new Date().toISOString());
+  }
+  const payload = { id: row.id, reactions: q.messageReactions.all(row.id).map(function (r) {
+    return { emoji: r.emoji, userId: r.user_id, username: r.username };
+  }) };
+  if (row.scope === 'public') io.to('public').emit('message:reaction', payload);
+  else if (row.scope === 'dm') {
+    io.to('u:' + row.sender_id).emit('message:reaction', payload);
+    if (row.dm_user_id) io.to('u:' + row.dm_user_id).emit('message:reaction', payload);
+  } else io.to('c:' + row.conversation_id).emit('message:reaction', payload);
+  res.json(payload);
+});
+
+/* ---------------- تحديث ملف التطبيق ---------------- */
+app.post('/api/app-apk', (req, res) => {
+  const token = process.env.APK_TOKEN;
+  if (!token) return res.status(404).json({ error: 'not found' });
+  if (String(req.headers['x-apk-token'] || '') !== token) return res.status(403).json({ error: 'forbidden' });
+  const chunks = [];
+  let size = 0;
+  let aborted = false;
+  req.on('data', function (c) {
+    size += c.length;
+    if (size > 60 * 1024 * 1024) { aborted = true; req.destroy(); return; }
+    chunks.push(c);
+  });
+  req.on('end', function () {
+    if (aborted) return;
+    const buf = Buffer.concat(chunks);
+    if (buf.length < 1024) return res.status(400).json({ error: 'empty' });
+    const tmp = path.join(DATA_DIR, 'app.apk.tmp');
+    fs.writeFileSync(tmp, buf);
+    fs.renameSync(tmp, path.join(DATA_DIR, 'app.apk'));
+    const sha = crypto.createHash('sha256').update(buf).digest('hex');
+    res.json({ ok: true, bytes: buf.length, sha256: sha });
+  });
+});
+
 /* ---------------- الحالات (24 ساعة) ---------------- */
 const STATUS_TTL_MS = 24 * 60 * 60 * 1000;
 
@@ -747,7 +871,7 @@ app.get('/app.apk', function (req, res) {
   if (!fs.existsSync(APP_APK)) return res.status(404).json({ error: 'ملف التطبيق مش موجود' });
   const size = fs.statSync(APP_APK).size;
   res.setHeader('Content-Type', 'application/vnd.android.package-archive');
-  res.setHeader('Content-Disposition', 'attachment; filename="arabchat-2.3.0.apk"');
+  res.setHeader('Content-Disposition', 'attachment; filename="arabchat-2.4.0.apk"'); // build 2.4.0 native UI
   res.setHeader('Content-Length', String(size));
   res.setHeader('Cache-Control', 'no-store');
   fs.createReadStream(APP_APK).pipe(res);
