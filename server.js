@@ -945,6 +945,8 @@ io.use(function (socket, next) {
   next();
 });
 
+const calls = new Map(); // callId -> {id, from, to, state}
+
 io.on('connection', function (socket) {
   socket.join('u:' + socket.user.id);
   socket.join('public');
@@ -993,6 +995,83 @@ io.on('connection', function (socket) {
     if (!q.memberRow.get(conv.id, socket.user.id)) return typeof ack === 'function' && ack({ error: 'انت مش عضو هنا' });
     socket.join('c:' + conv.id);
     if (typeof ack === 'function') ack({ ok: true });
+  });
+
+  /* ---------- مكالمات صوتية 1:1 (إشارات الرنين) ---------- */
+  function otherSide(call, uid) {
+    return call.from === uid ? call.to : call.from;
+  }
+
+  socket.on('call:invite', function (payload, ack) {
+    if (typeof ack !== 'function') ack = function () {};
+    const to = Number(payload && payload.to) || 0;
+    const target = q.userById.get(to);
+    if (!target) return ack({ error: 'المستخدم مش موجود' });
+    if (to === socket.user.id) return ack({ error: 'مش ممكن تكلم نفسك' });
+    // one active call per user at a time
+    for (const c of calls.values()) {
+      if (c.state !== 'ended' && (c.from === socket.user.id || c.to === socket.user.id)) {
+        return ack({ error: 'فيه مكالمة شغالة بالفعل' });
+      }
+    }
+    const callId = 'c-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7);
+    const call = {
+      id: callId,
+      from: socket.user.id,
+      fromName: socket.user.username,
+      to: to,
+      toName: target.username,
+      state: 'ringing',
+      startedAt: Date.now(),
+    };
+    calls.set(callId, call);
+    io.to('u:' + to).emit('call:incoming', { callId: callId, from: call.from, fromName: call.fromName });
+    ack({ callId: callId });
+  });
+
+  socket.on('call:accept', function (payload) {
+    const call = calls.get(String(payload && payload.callId));
+    if (!call || call.state === 'ended') return;
+    if (call.to !== socket.user.id) return;
+    call.state = 'active';
+    call.acceptedAt = Date.now();
+    io.to('u:' + call.from).emit('call:accepted', { callId: call.id });
+  });
+
+  socket.on('call:reject', function (payload) {
+    const call = calls.get(String(payload && payload.callId));
+    if (!call || call.state === 'ended') return;
+    if (call.to !== socket.user.id && call.from !== socket.user.id) return;
+    call.state = 'ended';
+    calls.delete(call.id);
+    io.to('u:' + otherSide(call, socket.user.id)).emit('call:rejected', { callId: call.id });
+  });
+
+  socket.on('call:hangup', function (payload) {
+    const call = calls.get(String(payload && payload.callId));
+    if (!call) return;
+    calls.delete(call.id);
+    call.state = 'ended';
+    io.to('u:' + otherSide(call, socket.user.id)).emit('call:ended', { callId: call.id });
+  });
+
+  socket.on('call:signal', function (payload) {
+    const call = calls.get(String(payload && payload.callId));
+    if (!call || call.state === 'ended') return;
+    if (call.from !== socket.user.id && call.to !== socket.user.id) return;
+    io.to('u:' + otherSide(call, socket.user.id)).emit('call:signal', {
+      callId: call.id,
+      data: payload && payload.data,
+    });
+  });
+
+  socket.on('disconnect', function () {
+    for (const call of Array.from(calls.values())) {
+      if (call.from !== socket.user.id && call.to !== socket.user.id) continue;
+      calls.delete(call.id);
+      call.state = 'ended';
+      io.to('u:' + otherSide(call, socket.user.id)).emit('call:ended', { callId: call.id });
+    }
   });
 });
 
