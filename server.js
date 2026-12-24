@@ -100,6 +100,9 @@ if (conversationColumns.indexOf('invite_token') === -1) db.exec('ALTER TABLE con
 if (conversationColumns.indexOf('locked') === -1) db.exec('ALTER TABLE conversations ADD COLUMN locked INTEGER NOT NULL DEFAULT 0');
 db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_conversations_username ON conversations (username) WHERE username IS NOT NULL');
 db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_conversations_invite ON conversations (invite_token) WHERE invite_token IS NOT NULL');
+db.prepare('SELECT id FROM conversations WHERE invite_token IS NULL').all().forEach(function (row) {
+  db.prepare('UPDATE conversations SET invite_token = ? WHERE id = ?').run(crypto.randomBytes(6).toString('hex'), row.id);
+});
 db.exec(`
   CREATE TABLE IF NOT EXISTS reactions (
     message_id INTEGER NOT NULL,
@@ -249,6 +252,7 @@ function cookieForSession(token, secure) {
 const app = express();
 app.set('trust proxy', 1);
 app.use(express.json({ limit: '6mb' }));
+app.use(express.urlencoded({ extended: false, limit: '64kb' }));
 app.use('/uploads', express.static(UPLOAD_DIR, { maxAge: '7d', immutable: true }));
 app.use(express.static(path.join(__dirname, 'public'), { maxAge: 0, etag: true }));
 
@@ -1005,6 +1009,141 @@ app.get('/app.apk', function (req, res) {
 });
 
 app.get('/healthz', function (req, res) { res.json({ ok: true }); });
+
+/* ---------------- صفحة الدعوة على الويب ---------------- */
+function esc(value) {
+  return String(value == null ? '' : value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function invitePage(opts) {
+  const { title, body } = opts;
+  return '<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">' +
+    '<meta name="viewport" content="width=device-width,initial-scale=1">' +
+    '<title>' + esc(title) + '</title><style>' +
+    '*{box-sizing:border-box}body{margin:0;background:#fff;color:#111;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Tahoma,Arial,sans-serif}' +
+    '.wrap{max-width:460px;margin:0 auto;padding:28px 20px 40px}' +
+    '.logo{font-weight:800;font-size:15px;letter-spacing:.2px;color:#111;margin-bottom:26px}' +
+    '.card{border:1px solid #e6e6e6;border-radius:20px;padding:22px;text-align:center}' +
+    '.avatar{width:88px;height:88px;border-radius:50%;background:#f0f0f0;margin:0 auto 14px;display:flex;align-items:center;justify-content:center;font-size:34px;font-weight:700;color:#111;overflow:hidden}' +
+    '.avatar img{width:100%;height:100%;object-fit:cover}' +
+    'h1{font-size:21px;margin:0 0 6px}.meta{color:#6e6e6e;font-size:13px;margin:0 0 4px}' +
+    '.handle{color:#111;font-size:13px;direction:ltr;display:inline-block;margin-bottom:14px}' +
+    'button,.btn{display:block;width:100%;border:0;border-radius:14px;padding:14px;font-size:15px;font-weight:700;font-family:inherit;cursor:pointer;text-decoration:none;text-align:center}' +
+    '.primary{background:#111;color:#fff;margin-top:8px}.ghost{background:#f2f2f2;color:#111;margin-top:10px}' +
+    'input{width:100%;border:1px solid #e0e0e0;border-radius:12px;padding:13px;font-size:15px;font-family:inherit;margin-top:10px;background:#fafafa}' +
+    'input:focus{outline:2px solid #111;background:#fff}' +
+    '.sep{display:flex;align-items:center;gap:10px;color:#9e9e9e;font-size:12px;margin:18px 0}' +
+    '.sep:before,.sep:after{content:"";flex:1;height:1px;background:#ececec}' +
+    '.note{color:#6e6e6e;font-size:12px;line-height:1.8;margin-top:16px}' +
+    '.err{background:#111;color:#fff;border-radius:12px;padding:11px;font-size:13px;margin-top:14px}' +
+    '.foot{text-align:center;color:#9e9e9e;font-size:11.5px;margin-top:22px}' +
+    '</style></head><body><div class="wrap"><div class="logo">درشة عربية</div>' + body +
+    '<div class="foot">arab-chat.song-dev.my.id</div></div></body></html>';
+}
+
+function findGroupByToken(token) {
+  return q.conversationByInvite.get(String(token || ''));
+}
+
+app.get('/g/:token', function (req, res) {
+  const conv = findGroupByToken(req.params.token);
+  const user = currentUser(req);
+  const joined = user && conv ? !!q.memberRow.get(conv.id, user.id) : false;
+  const joinedFlag = req.query.joined === '1';
+  const errorText = String(req.query.e || '');
+
+  if (!conv) {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    return res.status(200).send(invitePage({
+      title: 'الجروب مش موجود',
+      body: '<div class="card"><div class="avatar">؟</div><h1>الجروب مش موجود</h1>' +
+        '<p class="meta">اللينك ده قديم أو اتلغى.</p>' +
+        '<a class="btn primary" href="/app.apk">نزّل التطبيق</a></div>'
+    }));
+  }
+
+  const members = q.conversationMembers.all(conv.id);
+  const initial = (conv.name || '?').trim().charAt(0);
+  const avatar = conv.avatar
+    ? '<div class="avatar"><img src="' + esc(conv.avatar) + '" alt=""></div>'
+    : '<div class="avatar">' + esc(initial) + '</div>';
+
+  let action = '';
+  if (joined || joinedFlag) {
+    action = '<p class="meta" style="margin-top:14px">انت عضو في الجروب ده بالفعل.</p>' +
+      '<a class="btn primary" href="/app.apk">افتح التطبيق أو نزّله</a>';
+  } else if (user) {
+    action = '<form method="POST" action="/g/' + esc(req.params.token) + '/join">' +
+      '<button class="primary" type="submit">انضم للجروب</button></form>' +
+      '<a class="btn ghost" href="/app.apk">نزّل التطبيق</a>';
+  } else {
+    action = '<div class="sep">انضم من المتصفح</div>' +
+      '<form method="POST" action="/g/' + esc(req.params.token) + '/join">' +
+      '<input name="username" placeholder="اسم المستخدم" autocomplete="username" required>' +
+      '<input name="password" type="password" placeholder="كلمة السر" autocomplete="current-password" required>' +
+      '<button class="primary" type="submit" name="mode" value="login">دخول وانضمام</button>' +
+      '<button class="ghost" type="submit" name="mode" value="register">حساب جديد وانضمام</button>' +
+      '</form>' +
+      '<a class="btn ghost" href="/app.apk">نزّل التطبيق</a>' +
+      '<p class="note">لو معندكش حساب، اكتب اسم مستخدم وكلمة سر جديدين واضغط «حساب جديد».</p>';
+  }
+
+  if (errorText) action = '<div class="err">' + esc(errorText) + '</div>' + action;
+
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.send(invitePage({
+    title: conv.name + ' - دعوة',
+    body: '<div class="card">' + avatar + '<h1>' + esc(conv.name) + '</h1>' +
+      '<p class="meta">' + members.length + ' عضو</p>' +
+      (conv.username ? '<div class="handle">@' + esc(conv.username) + '</div>' : '') +
+      action + '</div>' +
+      '<p class="note" style="text-align:center">لينك الدعوة بيدخل أي حد للجروب. صاحب الجروب يقدر يغيّره من إعدادات الجروب.</p>'
+  }));
+});
+
+app.post('/g/:token/join', function (req, res) {
+  const token = req.params.token;
+  const conv = findGroupByToken(token);
+  if (!conv) return res.redirect(303, '/g/' + encodeURIComponent(token));
+
+  let user = currentUser(req);
+  if (!user) {
+    const username = cleanText((req.body || {}).username, 24);
+    const password = (req.body || {}).password;
+    const mode = String((req.body || {}).mode || 'login');
+    if (!username || typeof password !== 'string' || !password) {
+      return res.redirect(303, '/g/' + encodeURIComponent(token) + '?e=' + encodeURIComponent('اكتب اسم المستخدم وكلمة السر'));
+    }
+    if (mode === 'register') {
+      const bad = validateCredentials(username, password);
+      if (bad) return res.redirect(303, '/g/' + encodeURIComponent(token) + '?e=' + encodeURIComponent(bad));
+      const lower = username.toLowerCase();
+      if (q.userByName.get(lower)) {
+        return res.redirect(303, '/g/' + encodeURIComponent(token) + '?e=' + encodeURIComponent('الاسم ده محجوز، جرب اسم تاني'));
+      }
+      const info = q.insertUser.run(username, lower, hashPassword(password), new Date().toISOString());
+      user = q.userById.get(Number(info.lastInsertRowid));
+      res.setHeader('Set-Cookie', cookieForSession(makeSession(user.id), isSecure(req)));
+    } else {
+      const row = q.userByName.get(username.toLowerCase());
+      if (!row || !verifyPassword(password, row.password_hash)) {
+        return res.redirect(303, '/g/' + encodeURIComponent(token) + '?e=' + encodeURIComponent('اسم المستخدم أو كلمة السر غلط'));
+      }
+      user = q.userById.get(row.id);
+      res.setHeader('Set-Cookie', cookieForSession(makeSession(user.id), isSecure(req)));
+    }
+  }
+
+  if (user && !q.memberRow.get(conv.id, user.id)) {
+    q.addMember.run(conv.id, user.id, conv.type === 'channel' ? 'reader' : 'member', new Date().toISOString());
+  }
+  res.redirect(303, '/g/' + encodeURIComponent(token) + '?joined=1');
+});
 
 app.use(function (req, res) {
   res.status(404).json({ error: 'مش موجود' });
