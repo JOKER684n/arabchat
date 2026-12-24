@@ -1,0 +1,61 @@
+name: Build native APK
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'native-src.tar.gz'
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Extract native source
+        run: |
+          mkdir -p native
+          tar xzf native-src.tar.gz -C native
+          ls native
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.4'
+          channel: stable
+          cache: true
+
+      - name: Versions
+        run: |
+          flutter --version
+          java -version
+
+      - name: Dependencies
+        working-directory: native
+        run: flutter pub get
+
+      - name: Build release APK (unsigned)
+        working-directory: native
+        run: flutter build apk --release --target-platform android-arm64
+
+      - name: Collect APK
+        run: |
+          ls -la native/build/app/outputs/flutter-apk/
+          cp native/build/app/outputs/flutter-apk/*.apk ./arabchat-${{ github.run_number }}.apk
+          sha256sum ./arabchat-${{ github.run_number }}.apk
+
+      - name: Publish APK as release asset
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: build-${{ github.run_number }}
+          files: arabchat-${{ github.run_number }}.apk
