@@ -125,6 +125,20 @@ const q = {
   userByName: db.prepare('SELECT * FROM users WHERE username_lower = ?'),
   userById: db.prepare('SELECT id, username, avatar FROM users WHERE id = ?'),
   listUsers: db.prepare('SELECT id, username, avatar FROM users WHERE id != ? ORDER BY username_lower'),
+  // Privacy: nobody gets a directory of every account. These are the people the
+  // caller already has a DM with, plus members of groups they belong to.
+  listKnownUsers: db.prepare(`SELECT DISTINCT u.id, u.username, u.avatar FROM users u
+      WHERE u.id != ?
+        AND (
+          u.id IN (SELECT dm_user_id FROM messages WHERE scope = 'dm' AND sender_id = ?)
+          OR u.id IN (SELECT sender_id FROM messages WHERE scope = 'dm' AND dm_user_id = ?)
+          OR u.id IN (SELECT m2.user_id FROM members m2
+                      WHERE m2.conversation_id IN (SELECT conversation_id FROM members WHERE user_id = ?))
+        )
+      ORDER BY u.username_lower`),
+  searchUsers: db.prepare(`SELECT id, username, avatar FROM users
+      WHERE id != ? AND username_lower LIKE ? ESCAPE '\\'
+      ORDER BY username_lower LIMIT 20`),
   insertConversation: db.prepare('INSERT INTO conversations (type, name, owner_id, created_at) VALUES (?, ?, ?, ?)'),
   conversationById: db.prepare('SELECT * FROM conversations WHERE id = ?'),
   addMember: db.prepare('INSERT OR IGNORE INTO members (conversation_id, user_id, role, created_at) VALUES (?, ?, ?, ?)'),
@@ -368,7 +382,16 @@ app.post('/api/logout', (req, res) => {
 
 app.get('/api/me', requireUser, (req, res) => res.json({ user: req.user }));
 
-app.get('/api/users', requireUser, (req, res) => res.json({ users: q.listUsers.all(req.user.id) }));
+app.get('/api/users', requireUser, (req, res) => {
+  // No query: only the people this account already talks to. A search of two or
+  // more characters looks a username up; shorter input returns nothing, so the
+  // endpoint cannot be walked one letter at a time to dump every account.
+  const raw = String((req.query && req.query.q) || '').trim().toLowerCase();
+  if (!raw) return res.json({ users: q.listKnownUsers.all(req.user.id, req.user.id, req.user.id, req.user.id) });
+  if (raw.length < 2) return res.json({ users: [] });
+  const like = '%' + raw.replace(/[\\%_]/g, '') + '%';
+  return res.json({ users: q.searchUsers.all(req.user.id, like) });
+});
 
 /* ---------------- المحادثات ---------------- */
 function conversationView(row) {
@@ -393,7 +416,7 @@ app.get('/api/conversations', requireUser, (req, res) => {
     return { id: row.id, type: row.type, name: row.name, ownerId: row.owner_id, members: q.conversationMembers.all(row.id) };
   });
   res.json({
-    users: q.listUsers.all(req.user.id),
+    users: q.listKnownUsers.all(req.user.id, req.user.id, req.user.id, req.user.id),
     groups: mine.filter(function (c) { return c.type === 'group'; }),
     channels: mine.filter(function (c) { return c.type === 'channel'; }),
     discover: discover
@@ -947,6 +970,30 @@ io.use(function (socket, next) {
 
 const calls = new Map(); // callId -> {id, from, to, state}
 
+// A ringing call that nobody answers, hangs up or rejects would otherwise sit in
+// this map forever and block every later call with "فيه مكالمة شغالة بالفعل".
+const CALL_RING_MS = 45000;
+const CALL_MAX_MS = 4 * 60 * 60 * 1000;
+function sweepCalls() {
+  const now = Date.now();
+  for (const c of Array.from(calls.values())) {
+    if (c.state === 'ended') { calls.delete(c.id); continue; }
+    const age = now - c.startedAt;
+    if (c.state === 'ringing' && age > CALL_RING_MS) {
+      calls.delete(c.id);
+      c.state = 'ended';
+      io.to('u:' + c.from).emit('call:ended', { callId: c.id, reason: 'no-answer' });
+      io.to('u:' + c.to).emit('call:ended', { callId: c.id, reason: 'missed' });
+    } else if (c.state === 'active' && age > CALL_MAX_MS) {
+      calls.delete(c.id);
+      c.state = 'ended';
+      io.to('u:' + c.from).emit('call:ended', { callId: c.id, reason: 'timeout' });
+      io.to('u:' + c.to).emit('call:ended', { callId: c.id, reason: 'timeout' });
+    }
+  }
+}
+setInterval(sweepCalls, 15000);
+
 io.on('connection', function (socket) {
   socket.join('u:' + socket.user.id);
   socket.join('public');
@@ -1006,12 +1053,19 @@ io.on('connection', function (socket) {
     if (typeof ack !== 'function') ack = function () {};
     const to = Number(payload && payload.to) || 0;
     const target = q.userById.get(to);
-    if (!target) return ack({ error: 'المستخدم مش موجود' });
-    if (to === socket.user.id) return ack({ error: 'مش ممكن تكلم نفسك' });
-    // one active call per user at a time
-    for (const c of calls.values()) {
+    if (!target) return ack({ error: 'المستخدم مش موجود', code: 'unknown-user' });
+    if (to === socket.user.id) return ack({ error: 'مش ممكن تكلم نفسك', code: 'self' });
+    // one active call per user at a time, but a ringing call older than the ring
+    // window is dead weight: drop it instead of refusing the new call
+    const now = Date.now();
+    for (const c of Array.from(calls.values())) {
       if (c.state !== 'ended' && (c.from === socket.user.id || c.to === socket.user.id)) {
-        return ack({ error: 'فيه مكالمة شغالة بالفعل' });
+        if (c.state === 'ringing' && now - c.startedAt > CALL_RING_MS) {
+          calls.delete(c.id);
+          c.state = 'ended';
+          continue;
+        }
+        return ack({ error: 'فيه مكالمة شغالة بالفعل', code: 'busy' });
       }
     }
     const callId = 'c-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7);
