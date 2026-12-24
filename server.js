@@ -95,6 +95,11 @@ const conversationColumns = db.prepare('PRAGMA table_info(conversations)').all()
 if (conversationColumns.indexOf('avatar') === -1) db.exec('ALTER TABLE conversations ADD COLUMN avatar TEXT');
 if (userColumns.indexOf('last_seen') === -1) db.exec('ALTER TABLE users ADD COLUMN last_seen TEXT');
 if (messageColumns.indexOf('audio') === -1) db.exec('ALTER TABLE messages ADD COLUMN audio TEXT');
+if (conversationColumns.indexOf('username') === -1) db.exec('ALTER TABLE conversations ADD COLUMN username TEXT');
+if (conversationColumns.indexOf('invite_token') === -1) db.exec('ALTER TABLE conversations ADD COLUMN invite_token TEXT');
+if (conversationColumns.indexOf('locked') === -1) db.exec('ALTER TABLE conversations ADD COLUMN locked INTEGER NOT NULL DEFAULT 0');
+db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_conversations_username ON conversations (username) WHERE username IS NOT NULL');
+db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_conversations_invite ON conversations (invite_token) WHERE invite_token IS NOT NULL');
 db.exec(`
   CREATE TABLE IF NOT EXISTS reactions (
     message_id INTEGER NOT NULL,
@@ -155,6 +160,15 @@ const q = {
   messageReactions: db.prepare('SELECT r.emoji, r.user_id, u.username FROM reactions r JOIN users u ON u.id = r.user_id WHERE r.message_id = ?'),
   upsertRead: db.prepare('INSERT INTO reads (chat_key, user_id, last_id, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(chat_key, user_id) DO UPDATE SET last_id = MAX(last_id, excluded.last_id), updated_at = excluded.updated_at'),
   readsFor: db.prepare('SELECT chat_key, user_id, last_id FROM reads'),
+  conversationByUsername: db.prepare('SELECT * FROM conversations WHERE username = ?'),
+  conversationByInvite: db.prepare('SELECT * FROM conversations WHERE invite_token = ?'),
+  setConversationUsername: db.prepare('UPDATE conversations SET username = ? WHERE id = ?'),
+  setConversationInvite: db.prepare('UPDATE conversations SET invite_token = ? WHERE id = ?'),
+  setConversationLocked: db.prepare('UPDATE conversations SET locked = ? WHERE id = ?'),
+  setConversationOwner: db.prepare('UPDATE conversations SET owner_id = ? WHERE id = ?'),
+  deleteConversation: db.prepare('DELETE FROM conversations WHERE id = ?'),
+  deleteConversationMembers: db.prepare('DELETE FROM members WHERE conversation_id = ?'),
+  deleteConversationMessages: db.prepare('DELETE FROM messages WHERE conversation_id = ?'),
   insertStatus: db.prepare('INSERT INTO statuses (user_id, body, image, created_at) VALUES (?, ?, ?, ?)'),
   statusById: db.prepare('SELECT * FROM statuses WHERE id = ?'),
   activeStatuses: db.prepare('SELECT * FROM statuses WHERE created_at > ? ORDER BY id ASC'),
@@ -355,7 +369,18 @@ app.get('/api/users', requireUser, (req, res) => res.json({ users: q.listUsers.a
 /* ---------------- المحادثات ---------------- */
 function conversationView(row) {
   const members = q.conversationMembers.all(row.id);
-  return { id: row.id, type: row.type, name: row.name, ownerId: row.owner_id, members, role: row.role };
+  return {
+    id: row.id,
+    type: row.type,
+    name: row.name,
+    ownerId: row.owner_id,
+    avatar: row.avatar || null,
+    username: row.username || null,
+    inviteToken: row.invite_token || null,
+    locked: !!row.locked,
+    members: members,
+    role: row.role
+  };
 }
 
 app.get('/api/conversations', requireUser, (req, res) => {
@@ -375,8 +400,14 @@ app.post('/api/groups', requireUser, (req, res) => {
   const name = cleanText(req.body && req.body.name, 40);
   if (name.length < 2) return res.status(400).json({ error: 'اكتب اسم للمجموعة (حرفين على الأقل)' });
   const memberIds = Array.isArray(req.body && req.body.memberIds) ? req.body.memberIds : [];
+  let username = cleanText((req.body || {}).username, 24).toLowerCase().replace(/[^a-z0-9_]/g, '');
+  if (username && (username.length < 3 || q.conversationByUsername.get(username))) {
+    username = '';
+  }
   const info = q.insertConversation.run('group', name, req.user.id, new Date().toISOString());
   const id = Number(info.lastInsertRowid);
+  if (username) q.setConversationUsername.run(username, id);
+  q.setConversationInvite.run(crypto.randomBytes(6).toString('hex'), id);
   q.addMember.run(id, req.user.id, 'owner', new Date().toISOString());
   memberIds.forEach(function (rawId) {
     const user = q.userById.get(Number(rawId));
@@ -392,6 +423,7 @@ app.post('/api/channels', requireUser, (req, res) => {
   if (name.length < 2) return res.status(400).json({ error: 'اكتب اسم للقناة (حرفين على الأقل)' });
   const info = q.insertConversation.run('channel', name, req.user.id, new Date().toISOString());
   const id = Number(info.lastInsertRowid);
+  q.setConversationInvite.run(crypto.randomBytes(6).toString('hex'), id);
   q.addMember.run(id, req.user.id, 'owner', new Date().toISOString());
   const row = q.conversationById.get(id);
   row.role = 'owner';
@@ -431,6 +463,9 @@ function canPost(userId, scope, id) {
     if (conv.type !== scope) return { error: 'نوع المحادثة غلط' };
     const member = q.memberRow.get(conv.id, userId);
     if (!member) return { error: 'انت مش عضو هنا' };
+    if (scope === 'group' && conv.locked && member.role !== 'owner' && member.role !== 'admin') {
+      return { error: 'المجموعة مقفولة — المشرفين بس اللي بيبعتوا' };
+    }
     if (scope === 'channel' && member.role !== 'owner') return { error: 'القناة دي للقراءة بس، صاحبها اللي بينشر' };
     return { ok: true, conversationId: conv.id };
   }
@@ -675,6 +710,98 @@ app.delete('/api/messages/:id', requireUser, (req, res) => {
     if (row.dm_user_id) io.to('u:' + row.dm_user_id).emit('message:delete', payload);
   } else io.to('c:' + row.conversation_id).emit('message:delete', payload);
   res.json({ ok: true, id: row.id });
+});
+
+/* ---------------- هوية المجموعة والانضمام ---------------- */
+function normalizeUsername(raw) {
+  return String(raw == null ? '' : raw).trim().toLowerCase().replace(/^@/, '').replace(/[^a-z0-9_]/g, '');
+}
+
+app.post('/api/conversations/:id/username', requireUser, (req, res) => {
+  const m = membership(Number(req.params.id), req.user.id);
+  if (m.error) return res.status(m.status).json({ error: m.error });
+  if (!m.isOwner) return res.status(403).json({ error: 'اسم المجموعة للمالك بس' });
+  const username = normalizeUsername((req.body || {}).username);
+  if (username.length < 3) return res.status(400).json({ error: 'الاسم لازم 3 حروف إنجليزي/أرقام على الأقل' });
+  const taken = q.conversationByUsername.get(username);
+  if (taken && taken.id !== m.conv.id) return res.status(409).json({ error: 'الاسم ده محجوز لمجموعة تانية' });
+  q.setConversationUsername.run(username, m.conv.id);
+  res.json({ conversation: convResponse(m.conv.id, req.user.id) });
+});
+
+app.post('/api/conversations/:id/lock', requireUser, (req, res) => {
+  const m = membership(Number(req.params.id), req.user.id);
+  if (m.error) return res.status(m.status).json({ error: m.error });
+  if (!m.canManage) return res.status(403).json({ error: 'القفل للمالك أو المشرف بس' });
+  const locked = !!(req.body || {}).locked;
+  q.setConversationLocked.run(locked ? 1 : 0, m.conv.id);
+  const view = convResponse(m.conv.id, req.user.id);
+  io.to('c:' + m.conv.id).emit('conversation:update', view);
+  res.json({ conversation: view });
+});
+
+app.post('/api/conversations/:id/transfer', requireUser, (req, res) => {
+  const m = membership(Number(req.params.id), req.user.id);
+  if (m.error) return res.status(m.status).json({ error: m.error });
+  if (!m.isOwner) return res.status(403).json({ error: 'نقل الملكية للمالك بس' });
+  const targetId = Number((req.body || {}).userId);
+  const target = q.memberRow.get(m.conv.id, targetId);
+  if (!target) return res.status(404).json({ error: 'العضو مش موجود' });
+  q.setMemberRole.run('owner', m.conv.id, targetId);
+  q.setMemberRole.run('admin', m.conv.id, req.user.id);
+  q.setConversationOwner.run(targetId, m.conv.id);
+  const view = convResponse(m.conv.id, req.user.id);
+  io.to('c:' + m.conv.id).emit('conversation:update', view);
+  res.json({ conversation: view });
+});
+
+app.delete('/api/conversations/:id', requireUser, (req, res) => {
+  const m = membership(Number(req.params.id), req.user.id);
+  if (m.error) return res.status(m.status).json({ error: m.error });
+  if (!m.isOwner) return res.status(403).json({ error: 'حذف المجموعة للمالك بس' });
+  io.to('c:' + m.conv.id).emit('conversation:removed', { id: m.conv.id });
+  q.deleteConversationMessages.run(m.conv.id);
+  q.deleteConversationMembers.run(m.conv.id);
+  q.deleteConversation.run(m.conv.id);
+  res.json({ ok: true, id: m.conv.id });
+});
+
+app.get('/api/groups/find', requireUser, (req, res) => {
+  const raw = String(req.query.q || '');
+  const username = normalizeUsername(raw);
+  let conv = username ? q.conversationByUsername.get(username) : null;
+  if (!conv) {
+    const token = raw.split('/').filter(Boolean).pop() || '';
+    if (token) conv = q.conversationByInvite.get(token);
+  }
+  if (!conv) return res.status(404).json({ error: 'مفيش مجموعة بالاسم أو اللينك ده' });
+  const members = q.conversationMembers.all(conv.id);
+  res.json({
+    conversation: {
+      id: conv.id,
+      type: conv.type,
+      name: conv.name,
+      username: conv.username || null,
+      avatar: conv.avatar || null,
+      memberCount: members.length,
+      joined: !!q.memberRow.get(conv.id, req.user.id)
+    }
+  });
+});
+
+app.post('/api/join', requireUser, (req, res) => {
+  const raw = String((req.body || {}).q || '');
+  const username = normalizeUsername(raw);
+  let conv = username ? q.conversationByUsername.get(username) : null;
+  if (!conv) {
+    const token = raw.split('/').filter(Boolean).pop() || '';
+    if (token) conv = q.conversationByInvite.get(token);
+  }
+  if (!conv) return res.status(404).json({ error: 'مفيش مجموعة بالاسم أو اللينك ده' });
+  if (!q.memberRow.get(conv.id, req.user.id)) {
+    q.addMember.run(conv.id, req.user.id, conv.type === 'channel' ? 'reader' : 'member', new Date().toISOString());
+  }
+  res.json({ conversation: convResponse(conv.id, req.user.id) });
 });
 
 /* ---------------- القراءة والتقييمات ---------------- */
