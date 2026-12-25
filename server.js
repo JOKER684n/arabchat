@@ -1135,9 +1135,19 @@ function saveImageDataUrl(dataUrl) {
 app.get('/api/statuses', requireUser, (req, res) => {
   const cutoff = new Date(Date.now() - STATUS_TTL_MS).toISOString();
   q.deleteOldStatuses.run(cutoff);
-  const known = new Set(q.listKnownUsers.all(req.user.id, req.user.id, req.user.id, req.user.id).map(function (u) { return u.id; }));
-  known.add(req.user.id);
-  const rows = q.activeStatuses.all(cutoff).filter(function (r) { return known.has(r.user_id); });
+  // Statuses come only from people this account already knows. Wrapped so a
+  // failure here can never take the whole feed down with a 500.
+  const known = new Set([req.user.id]);
+  try {
+    q.listKnownUsers.all(req.user.id, req.user.id, req.user.id, req.user.id)
+      .forEach(function (u) { known.add(u.id); });
+  } catch (e) {}
+  let rows = [];
+  try {
+    rows = q.activeStatuses.all(cutoff).filter(function (r) { return known.has(r.user_id); });
+  } catch (e) {
+    rows = [];
+  }
   const byUser = new Map();
   rows.forEach(function (row) {
     if (!byUser.has(row.user_id)) {
