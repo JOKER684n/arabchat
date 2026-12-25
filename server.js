@@ -440,8 +440,14 @@ app.get('/api/conversations', requireUser, (req, res) => {
   const discover = q.discoverConversations.all(req.user.id).map(function (row) {
     return { id: row.id, type: row.type, name: row.name, ownerId: row.owner_id, members: q.conversationMembers.all(row.id) };
   });
+  const onlineIds = new Set(Object.keys(io.sockets.adapter.rooms)
+    .filter(function (name) { return name.indexOf('u:') === 0; })
+    .map(function (name) { return Number(name.slice(2)); }));
+  const withPresence = function (rows) {
+    return rows.map(function (u) { return Object.assign({}, u, { online: onlineIds.has(u.id) }); });
+  };
   res.json({
-    users: q.listUsers.all(req.user.id),
+    users: withPresence(q.listUsers.all(req.user.id)),
     groups: mine.filter(function (c) { return c.type === 'group'; }),
     channels: mine.filter(function (c) { return c.type === 'channel'; }),
     discover: discover
@@ -1076,6 +1082,17 @@ io.use(function (socket, next) {
 io.on('connection', function (socket) {
   socket.join('u:' + socket.user.id);
   socket.join('public');
+  const presenceRoom = 'u:' + socket.user.id;
+  if (!io.sockets.adapter.rooms.get(presenceRoom) || io.sockets.adapter.rooms.get(presenceRoom).size <= 1) {
+    io.emit('presence:update', { userId: socket.user.id, online: true });
+  }
+  socket.on('disconnect', function () {
+    const room = io.sockets.adapter.rooms.get(presenceRoom);
+    if (!room || room.size === 0) {
+      try { q.setUserSeen.run(new Date().toISOString(), socket.user.id); } catch (e) {}
+      io.emit('presence:update', { userId: socket.user.id, online: false, last_seen: new Date().toISOString() });
+    }
+  });
   q.myConversations.all(socket.user.id).forEach(function (conv) { socket.join('c:' + conv.id); });
 
   socket.on('message:send', function (payload, ack) {
