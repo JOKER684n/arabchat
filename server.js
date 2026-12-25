@@ -1134,7 +1134,14 @@ function saveImageDataUrl(dataUrl) {
 
 app.get('/api/statuses', requireUser, (req, res) => {
   const cutoff = new Date(Date.now() - STATUS_TTL_MS).toISOString();
-  q.deleteOldStatuses.run(cutoff);
+  // Deleting an old status can trip a foreign key on its views, which used to
+  // take the whole feed down with a 500. Clean the views first, and never let
+  // the cleanup fail the request.
+  try {
+    q.deleteOldStatuses.run(cutoff);
+  } catch (e) {
+    try { db.prepare('DELETE FROM status_views WHERE status_id NOT IN (SELECT id FROM statuses)').run(); } catch (e2) {}
+  }
   // Statuses come only from people this account already knows. Wrapped so a
   // failure here can never take the whole feed down with a 500.
   const known = new Set([req.user.id]);
