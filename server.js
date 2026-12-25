@@ -278,14 +278,27 @@ app.use(express.json({ limit: '6mb' }));
 app.use(express.urlencoded({ extended: false, limit: '64kb' }));
 // publishedApkRoute: a published APK (posted to /api/app-apk) must win over the
 // copy committed in public/, or an upload would silently change nothing.
-const APP_APK_EARLY = path.join(DATA_DIR, 'app.apk');
-const TEST_APK_EARLY = path.join(DATA_DIR, 'arabchat-test.apk');
+// The published file only wins when it is newer than the one in public/, so a
+// stale upload sitting on the volume can never shadow a fresh repo build.
+function publishedApk(name) {
+  const onVolume = path.join(DATA_DIR, name);
+  const inRepo = path.join(__dirname, 'public', name);
+  try {
+    if (!fs.existsSync(onVolume)) return null;
+    if (!fs.existsSync(inRepo)) return onVolume;
+    return fs.statSync(onVolume).mtimeMs >= fs.statSync(inRepo).mtimeMs ? onVolume : null;
+  } catch (e) {
+    return null;
+  }
+}
 app.get('/app.apk', function (req, res, next) {
-  if (fs.existsSync(APP_APK_EARLY)) return res.sendFile(APP_APK_EARLY);
+  const f = publishedApk('app.apk');
+  if (f) return res.sendFile(f);
   next();
 });
 app.get('/arabchat-test.apk', function (req, res, next) {
-  if (fs.existsSync(TEST_APK_EARLY)) return res.sendFile(TEST_APK_EARLY);
+  const f = publishedApk('arabchat-test.apk');
+  if (f) return res.sendFile(f);
   next();
 });
 app.use('/uploads', express.static(UPLOAD_DIR, { maxAge: '7d', immutable: true }));
