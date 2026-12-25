@@ -1200,7 +1200,7 @@ app.post('/api/call/invite', requireUser, (req, res) => {
   const targetSockets = room ? room.size : 0;
   pushCallEvent(to, 'call:incoming', { callId: callId, from: call.from, fromName: call.fromName });
   rememberCall({ at: new Date().toISOString(), from: call.from, to: to, callId: callId, targetSockets: targetSockets, result: 'ringing-http' });
-  res.json({ callId: callId, targetSockets: targetSockets });
+  res.json({ callId: callId, targetSockets: targetSockets, toName: target.username });
 });
 
 app.get('/api/call/events', requireUser, (req, res) => {
