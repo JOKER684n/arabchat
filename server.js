@@ -94,6 +94,12 @@ if (userColumns.indexOf('avatar') === -1) db.exec('ALTER TABLE users ADD COLUMN 
 const conversationColumns = db.prepare('PRAGMA table_info(conversations)').all().map(function (c) { return c.name; });
 if (conversationColumns.indexOf('avatar') === -1) db.exec('ALTER TABLE conversations ADD COLUMN avatar TEXT');
 if (userColumns.indexOf('last_seen') === -1) db.exec('ALTER TABLE users ADD COLUMN last_seen TEXT');
+// A real, server-side verified flag: any account can be marked, the client only renders it.
+if (userColumns.indexOf('verified') === -1) db.exec('ALTER TABLE users ADD COLUMN verified INTEGER NOT NULL DEFAULT 0');
+// Seeded verified accounts: a real column, so anyone can be marked later.
+try {
+  db.prepare("UPDATE users SET verified = 1 WHERE username_lower IN ('arab.chat','m.song')").run();
+} catch (e) { /* table not ready yet on a brand new database */ }
 if (messageColumns.indexOf('audio') === -1) db.exec('ALTER TABLE messages ADD COLUMN audio TEXT');
 if (conversationColumns.indexOf('username') === -1) db.exec('ALTER TABLE conversations ADD COLUMN username TEXT');
 if (conversationColumns.indexOf('invite_token') === -1) db.exec('ALTER TABLE conversations ADD COLUMN invite_token TEXT');
@@ -123,10 +129,10 @@ db.exec(`
 const q = {
   insertUser: db.prepare('INSERT INTO users (username, username_lower, password_hash, created_at) VALUES (?, ?, ?, ?)'),
   userByName: db.prepare('SELECT * FROM users WHERE username_lower = ?'),
-  userById: db.prepare('SELECT id, username, avatar FROM users WHERE id = ?'),
-  listUsers: db.prepare('SELECT id, username, avatar FROM users WHERE id != ? ORDER BY username_lower'),
+  userById: db.prepare('SELECT id, username, avatar, verified FROM users WHERE id = ?'),
+  listUsers: db.prepare('SELECT id, username, avatar, verified FROM users WHERE id != ? ORDER BY username_lower'),
   // Privacy: no directory. Only people the caller already shares a DM or a group with.
-  listKnownUsers: db.prepare(`SELECT DISTINCT u.id, u.username, u.avatar FROM users u
+  listKnownUsers: db.prepare(`SELECT DISTINCT u.id, u.username, u.avatar, u.verified FROM users u
       WHERE u.id != ?
         AND (
           u.id IN (SELECT dm_user_id FROM messages WHERE scope = 'dm' AND sender_id = ?)
@@ -135,14 +141,14 @@ const q = {
                       WHERE m2.conversation_id IN (SELECT conversation_id FROM members WHERE user_id = ?))
         )
       ORDER BY u.username_lower`),
-  searchUsers: db.prepare(`SELECT id, username, avatar FROM users
+  searchUsers: db.prepare(`SELECT id, username, avatar, verified FROM users
       WHERE id != ? AND username_lower LIKE ? ESCAPE '\\'
       ORDER BY username_lower LIMIT 20`),
   insertConversation: db.prepare('INSERT INTO conversations (type, name, owner_id, created_at) VALUES (?, ?, ?, ?)'),
   conversationById: db.prepare('SELECT * FROM conversations WHERE id = ?'),
   addMember: db.prepare('INSERT OR IGNORE INTO members (conversation_id, user_id, role, created_at) VALUES (?, ?, ?, ?)'),
   memberRow: db.prepare('SELECT * FROM members WHERE conversation_id = ? AND user_id = ?'),
-  conversationMembers: db.prepare(`SELECT u.id, u.username, u.avatar, m.role FROM members m JOIN users u ON u.id = m.user_id
+  conversationMembers: db.prepare(`SELECT u.id, u.username, u.avatar, u.verified, m.role FROM members m JOIN users u ON u.id = m.user_id
       WHERE m.conversation_id = ? ORDER BY m.role = 'owner' DESC, u.username_lower`),
   myConversations: db.prepare(`SELECT c.*, m.role FROM members m JOIN conversations c ON c.id = m.conversation_id
       WHERE m.user_id = ? ORDER BY c.id DESC`),
@@ -335,7 +341,7 @@ function serializeMessage(row) {
     body: row.body,
     image: row.image || null,
     created_at: row.created_at,
-    from: sender ? { id: sender.id, username: sender.username, avatar: sender.avatar || null } : { id: row.sender_id, username: '؟' },
+    from: sender ? { id: sender.id, username: sender.username, avatar: sender.avatar || null, verified: !!sender.verified } : { id: row.sender_id, username: '؟' },
     audio: row.audio || null,
     deleted: !!row.deleted,
     replyTo: row.reply_to ? replyView(row.reply_to) : null,
@@ -371,7 +377,7 @@ app.post('/api/login', (req, res) => {
   const user = q.userByName.get(username.toLowerCase());
   if (!user || !verifyPassword(password, user.password_hash)) return res.status(401).json({ error: 'اسم المستخدم أو كلمة السر غلط' });
   res.setHeader('Set-Cookie', cookieForSession(makeSession(user.id), isSecure(req)));
-  res.json({ user: { id: user.id, username: user.username } });
+  res.json({ user: { id: user.id, username: user.username, avatar: user.avatar || null, verified: !!user.verified } });
 });
 
 app.post('/api/logout', (req, res) => {
