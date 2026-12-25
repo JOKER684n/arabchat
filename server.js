@@ -103,6 +103,10 @@ try {
   db.prepare("UPDATE users SET verified = 1 WHERE username_lower IN ('arab.chat','m.song')").run();
 } catch (e) { /* table not ready yet on a brand new database */ }
 if (messageColumns.indexOf('audio') === -1) db.exec('ALTER TABLE messages ADD COLUMN audio TEXT');
+// Real delivery and read state, per message: the sender's ticks read from these.
+if (messageColumns.indexOf('delivered_at') === -1) db.exec('ALTER TABLE messages ADD COLUMN delivered_at TEXT');
+if (messageColumns.indexOf('read_at') === -1) db.exec('ALTER TABLE messages ADD COLUMN read_at TEXT');
+db.exec('CREATE INDEX IF NOT EXISTS idx_messages_unread ON messages (dm_user_id, sender_id, read_at)');
 if (conversationColumns.indexOf('username') === -1) db.exec('ALTER TABLE conversations ADD COLUMN username TEXT');
 if (conversationColumns.indexOf('invite_token') === -1) db.exec('ALTER TABLE conversations ADD COLUMN invite_token TEXT');
 if (conversationColumns.indexOf('locked') === -1) db.exec('ALTER TABLE conversations ADD COLUMN locked INTEGER NOT NULL DEFAULT 0');
@@ -179,6 +183,12 @@ const q = {
   memberCount: db.prepare('SELECT COUNT(*) AS n FROM members WHERE conversation_id = ?'),
   softDeleteMessage: db.prepare("UPDATE messages SET deleted = 1, body = '', image = NULL WHERE id = ?"),
   setUserSeen: db.prepare('UPDATE users SET last_seen = ? WHERE id = ?'),
+  markDeliveredDm: db.prepare("UPDATE messages SET delivered_at = ? WHERE scope = 'dm' AND dm_user_id = ? AND sender_id = ? AND delivered_at IS NULL"),
+  markReadDm: db.prepare("UPDATE messages SET read_at = ?, delivered_at = COALESCE(delivered_at, ?) WHERE scope = 'dm' AND dm_user_id = ? AND sender_id = ? AND read_at IS NULL"),
+  markDeliveredConv: db.prepare("UPDATE messages SET delivered_at = ? WHERE scope = ? AND conversation_id = ? AND sender_id != ? AND delivered_at IS NULL"),
+  markReadConv: db.prepare("UPDATE messages SET read_at = ?, delivered_at = COALESCE(delivered_at, ?) WHERE scope = ? AND conversation_id = ? AND sender_id != ? AND read_at IS NULL"),
+  unreadDm: db.prepare("SELECT sender_id AS peer, COUNT(*) AS n FROM messages WHERE scope = 'dm' AND dm_user_id = ? AND read_at IS NULL AND deleted = 0 GROUP BY sender_id"),
+  unreadConv: db.prepare("SELECT conversation_id AS peer, COUNT(*) AS n FROM messages WHERE scope IN ('group','channel') AND conversation_id IS NOT NULL AND sender_id != ? AND read_at IS NULL AND deleted = 0 GROUP BY conversation_id"),
   insertMessageAudio: db.prepare('INSERT INTO messages (scope, conversation_id, dm_user_id, sender_id, body, image, audio, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'),
   insertMessageAudioReply: db.prepare('INSERT INTO messages (scope, conversation_id, dm_user_id, sender_id, body, image, audio, created_at, reply_to) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'),
   setReaction: db.prepare('INSERT INTO reactions (message_id, user_id, emoji, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(message_id, user_id) DO UPDATE SET emoji = excluded.emoji'),
@@ -372,6 +382,8 @@ function serializeMessage(row) {
     created_at: row.created_at,
     from: sender ? { id: sender.id, username: sender.username, avatar: sender.avatar || null, verified: !!sender.verified, last_seen: sender.last_seen || null } : { id: row.sender_id, username: '؟' },
     audio: row.audio || null,
+    deliveredAt: row.delivered_at || null,
+    readAt: row.read_at || null,
     deleted: !!row.deleted,
     replyTo: row.reply_to ? replyView(row.reply_to) : null,
     reactions: q.messageReactions.all(row.id).map(function (r) {
@@ -653,6 +665,14 @@ app.get('/api/messages', requireUser, (req, res) => {
     const other = q.userById.get(Number(req.query.id));
     if (!other) return res.status(404).json({ error: 'المستخدم مش موجود' });
     const rows = q.dmMessages.all(after, req.user.id, other.id, other.id, req.user.id, limit);
+    // Reaching the device is delivery, even if the chat is never opened.
+    try {
+      const now = new Date().toISOString();
+      const changed = q.markDeliveredDm.run(now, req.user.id, other.id);
+      if (changed && changed.changes > 0) {
+        io.to('u:' + other.id).emit('message:delivered', { scope: 'dm', id: req.user.id, by: req.user.id, at: now });
+      }
+    } catch (e) {}
     return res.json({ messages: rows.map(serializeMessage) });
   }
   if (scope === 'group' || scope === 'channel') {
@@ -934,7 +954,31 @@ app.post('/api/read', requireUser, (req, res) => {
   const key = String((req.body || {}).key || '').slice(0, 64);
   const lastId = Number((req.body || {}).lastId || 0) || 0;
   if (!key) return res.status(400).json({ error: 'مفتاح المحادثة مطلوب' });
-  q.upsertRead.run(key, req.user.id, lastId, new Date().toISOString());
+  const nowIso = new Date().toISOString();
+  q.upsertRead.run(key, req.user.id, lastId, nowIso);
+  // The per-message marks the sender's ticks are drawn from.
+  try {
+    if (key.indexOf('dm:') === 0) {
+      const peer = Number(key.slice(3)) || 0;
+      if (peer) q.markReadDm.run(nowIso, nowIso, req.user.id, peer);
+    } else if (key.indexOf('group:') === 0 || key.indexOf('channel:') === 0) {
+      const convId = Number(key.split(':')[1]) || 0;
+      const scope = key.split(':')[0];
+      if (convId) q.markReadConv.run(nowIso, nowIso, scope, convId, req.user.id);
+    }
+  } catch (e) {}
+  // Tell the other side of this chat that it has been read, so the sender's
+  // ticks turn without waiting for a refresh.
+  const payload = { key: key, by: req.user.id, lastId: lastId, at: nowIso };
+  try {
+    if (key === 'public') {
+      io.to('public').emit('message:read', payload);
+    } else if (key.indexOf('dm:') === 0) {
+      io.to('u:' + key.slice(3)).emit('message:read', payload);
+    } else if (key.indexOf('group:') === 0 || key.indexOf('channel:') === 0) {
+      io.to('c:' + key.split(':')[1]).emit('message:read', payload);
+    }
+  } catch (e) {}
   res.json({ ok: true });
 });
 
