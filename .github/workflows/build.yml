@@ -53,9 +53,20 @@ jobs:
           cp native/build/app/outputs/flutter-apk/*.apk ./arabchat-${{ github.run_number }}.apk
           sha256sum ./arabchat-${{ github.run_number }}.apk
 
+      # The side-by-side test app: own applicationId, own data, label "ArabChat Test".
+      # It exists only in this workflow, never in the normal release path.
+      - name: Build test-variant APK (unsigned)
+        run: |
+          echo "testVariant=true" >> native/android/gradle.properties
+          cd native && flutter build apk --release --target-platform android-arm64
+          cp build/app/outputs/flutter-apk/app-release.apk ../arabchat-test-${{ github.run_number }}.apk
+          sha256sum ../arabchat-test-${{ github.run_number }}.apk
+
       - name: Publish APK as release asset
         uses: softprops/action-gh-release@v2
         with:
           tag_name: build-${{ github.run_number }}
           name: build-${{ github.run_number }}
-          files: arabchat-${{ github.run_number }}.apk
+          files: |
+            arabchat-${{ github.run_number }}.apk
+            arabchat-test-${{ github.run_number }}.apk
