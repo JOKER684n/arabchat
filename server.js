@@ -113,6 +113,7 @@ if (conversationColumns.indexOf('description') === -1) db.exec('ALTER TABLE conv
 if (conversationColumns.indexOf('locked') === -1) db.exec('ALTER TABLE conversations ADD COLUMN locked INTEGER NOT NULL DEFAULT 0');
 db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_conversations_username ON conversations (username) WHERE username IS NOT NULL');
 db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_conversations_invite ON conversations (invite_token) WHERE invite_token IS NOT NULL');
+db.exec('CREATE TABLE IF NOT EXISTS blocks (blocker_id INTEGER NOT NULL REFERENCES users(id), blocked_id INTEGER NOT NULL REFERENCES users(id), created_at TEXT NOT NULL, PRIMARY KEY (blocker_id, blocked_id))');
 db.prepare('SELECT id FROM conversations WHERE invite_token IS NULL').all().forEach(function (row) {
   db.prepare('UPDATE conversations SET invite_token = ? WHERE id = ?').run(crypto.randomBytes(6).toString('hex'), row.id);
 });
@@ -201,6 +202,10 @@ const q = {
   conversationByInvite: db.prepare('SELECT * FROM conversations WHERE invite_token = ?'),
   setConversationUsername: db.prepare('UPDATE conversations SET username = ? WHERE id = ?'),
   setConversationInvite: db.prepare('UPDATE conversations SET invite_token = ? WHERE id = ?'),
+  blockRow: db.prepare('SELECT 1 FROM blocks WHERE blocker_id = ? AND blocked_id = ?'),
+  addBlock: db.prepare('INSERT OR IGNORE INTO blocks (blocker_id, blocked_id, created_at) VALUES (?, ?, ?)'),
+  removeBlock: db.prepare('DELETE FROM blocks WHERE blocker_id = ? AND blocked_id = ?'),
+  myBlocks: db.prepare('SELECT blocked_id, created_at FROM blocks WHERE blocker_id = ? ORDER BY created_at DESC'),
   setConversationDescription: db.prepare('UPDATE conversations SET description = ? WHERE id = ?'),
   conversationPostCount: db.prepare('SELECT COUNT(*) AS n FROM messages WHERE conversation_id = ?'),
   setConversationLocked: db.prepare('UPDATE conversations SET locked = ? WHERE id = ?'),
@@ -420,6 +425,30 @@ app.post('/api/login', (req, res) => {
   res.json({ user: { id: user.id, username: user.username, avatar: user.avatar || null, verified: !!user.verified } });
 });
 
+/* ---------------- الحظر: نقاط النهاية ---------------- */
+app.post('/api/users/:id/block', requireUser, (req, res) => {
+  const target = q.userById.get(Number(req.params.id));
+  if (!target) return res.status(404).json({ error: 'المستخدم مش موجود' });
+  if (target.id === req.user.id) return res.status(400).json({ error: 'مش ممكن تحظر نفسك' });
+  q.addBlock.run(req.user.id, target.id, new Date().toISOString());
+  // The existing chat is kept, but neither side can write into it while the block
+  // stands; unblocking reopens writing and restores nothing that was removed.
+  res.json({ blocked: true, userId: target.id });
+});
+
+app.delete('/api/users/:id/block', requireUser, (req, res) => {
+  q.removeBlock.run(req.user.id, Number(req.params.id));
+  res.json({ blocked: false, userId: Number(req.params.id) });
+});
+
+app.get('/api/blocks', requireUser, (req, res) => {
+  const rows = q.myBlocks.all(req.user.id).map(function (r) {
+    const u = q.userById.get(r.blocked_id);
+    return u ? { id: u.id, username: u.username, avatar: u.avatar || null, since: r.created_at } : null;
+  }).filter(Boolean);
+  res.json({ blocks: rows });
+});
+
 app.post('/api/logout', (req, res) => {
   res.setHeader('Set-Cookie', SESSION_COOKIE + '=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0');
   res.json({ ok: true });
@@ -488,7 +517,10 @@ app.get('/api/conversations', requireUser, (req, res) => {
     .filter(function (name) { return name.indexOf('u:') === 0; })
     .map(function (name) { return Number(name.slice(2)); }));
   const withPresence = function (rows) {
-    return rows.map(function (u) { return Object.assign({}, u, { online: onlineIds.has(u.id) }); });
+    return rows.map(function (u) {
+      const hidden = eitherBlocked(req.user.id, u.id);
+      return Object.assign({}, u, { online: !hidden && onlineIds.has(u.id), last_seen: hidden ? null : u.last_seen });
+    });
   };
   res.json({
     users: withPresence(q.listUsers.all(req.user.id)),
@@ -551,12 +583,25 @@ app.get('/api/conversations/:id', requireUser, (req, res) => {
 });
 
 /* ---------------- الرسائل ---------------- */
+/* ---------------- الحظر ----------------
+   A block is enforced here, on the server, in every place a blocked person could
+   reach the blocker: messages, calls, presence and lists. */
+function blockedPair(a, b) {
+  return !!q.blockRow.get(Number(a), Number(b));
+}
+function eitherBlocked(a, b) {
+  return blockedPair(a, b) || blockedPair(b, a);
+}
+
 function canPost(userId, scope, id) {
   if (scope === 'public') return { ok: true };
   if (scope === 'dm') {
     const other = q.userById.get(Number(id));
     if (!other) return { error: 'المستخدم مش موجود' };
     if (other.id === userId) return { error: 'مش ممكن تبعت لنفسك' };
+    if (eitherBlocked(userId, other.id)) {
+      return { error: 'مش ممكن تبعت لهذا المستخدم — فيه حظر بينكم' };
+    }
     return { ok: true, dmUserId: other.id };
   }
   if (scope === 'group' || scope === 'channel') {
@@ -1233,6 +1278,13 @@ io.on('connection', function (socket) {
   });
 
   socket.on('call:invite', function (payload, ack) {
+    try {
+      const targetId = Number((payload || {}).to) || 0;
+      if (targetId && eitherBlocked(socket.data.userId || 0, targetId)) {
+        if (typeof ack === 'function') ack({ error: 'فيه حظر بينكم', code: 'blocked' });
+        return;
+      }
+    } catch (e) {}
     if (typeof ack !== 'function') ack = function () {};
     const to = Number(payload && payload.to) || 0;
     const target = q.userById.get(to);
@@ -1343,6 +1395,9 @@ app.post('/api/call/invite', requireUser, (req, res) => {
   const target = q.userById.get(to);
   if (!target) return res.status(404).json({ error: 'المستخدم مش موجود', code: 'unknown-user' });
   if (to === req.user.id) return res.status(400).json({ error: 'مش ممكن تكلم نفسك', code: 'self' });
+  if (eitherBlocked(req.user.id, to)) {
+    return res.status(403).json({ error: 'مش ممكن تكلم هذا المستخدم — فيه حظر بينكم', code: 'blocked' });
+  }
   const now = Date.now();
   for (const c of Array.from(calls.values())) {
     if (c.state !== 'ended' && (c.from === req.user.id || c.to === req.user.id)) {
