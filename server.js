@@ -1313,11 +1313,24 @@ app.get('/auth/google/callback', async (req, res) => {
     } else if (!user) {
       return fail('تعذر إنشاء الحساب');
     }
-    res.setHeader('Set-Cookie', cookieForSession(makeSession(user.id), isSecure(req)));
-    res.redirect('/?login=google');
+    const sid = makeSession(user.id);
+    res.setHeader('Set-Cookie', cookieForSession(sid, isSecure(req)));
+    // The app cannot read the browser's cookie, so the same session token also
+    // travels back on the app's own link: the phone catches it and signs in.
+    res.redirect(PUBLIC_BASE + '/auth/done?sid=' + encodeURIComponent(sid));
   } catch (e) {
     return fail('حصلت مشكلة في تسجيل الدخول بجوجل');
   }
+});
+
+app.get('/auth/done', (req, res) => {
+  res.type('text/html; charset=utf-8').send(
+    '<!doctype html><html dir="rtl" lang="ar"><meta charset="utf-8">' +
+    '<meta name="viewport" content="width=device-width,initial-scale=1">' +
+    '<body style="margin:0;background:#08070B;color:#F5F2F8;font-family:system-ui,sans-serif;display:flex;' +
+    'align-items:center;justify-content:center;height:100vh;text-align:center">' +
+    '<div><div style="font-size:20px;font-weight:700;margin-bottom:8px">تم تسجيل الدخول</div>' +
+    '<div style="color:#96909F;font-size:14px">ارجع لتطبيق عرب شات، هيقولك تمام.</div></div></body></html>');
 });
 
 /* ---------------- تحميل تطبيق الأندرويد ---------------- */
