@@ -58,6 +58,9 @@ self.addEventListener('fetch', function (event) {
 
   // الـ API دايماً من الشبكة — التطبيق عنده كاش لوحده (IndexedDB)
   if (url.origin === self.location.origin && url.pathname.indexOf('/api/') === 0) return;
+  // تسجيل الدخول بجوجل: لازم يروح للسيرفر مباشرة. لو الـservice worker رد عليه،
+  // هيقدّم صفحة التطبيق ومش هيحصل تحويل خالص.
+  if (url.origin === self.location.origin && url.pathname.indexOf('/auth/') === 0) return;
 
   // فتح التطبيق نفسه (navigation): شبكة الأول، ولو مفيش نت نفتح النسخة المحفوظة
   if (request.mode === 'navigate') {
