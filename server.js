@@ -131,12 +131,12 @@ db.exec(`
 const q = {
   insertUser: db.prepare('INSERT INTO users (username, username_lower, password_hash, created_at) VALUES (?, ?, ?, ?)'),
   userByName: db.prepare('SELECT * FROM users WHERE username_lower = ?'),
-  userById: db.prepare('SELECT id, username, avatar, verified FROM users WHERE id = ?'),
-  userByEmail: db.prepare('SELECT id, username, avatar, verified FROM users WHERE email = ?'),
+  userById: db.prepare('SELECT id, username, avatar, verified, last_seen FROM users WHERE id = ?'),
+  userByEmail: db.prepare('SELECT id, username, avatar, verified, last_seen FROM users WHERE email = ?'),
   setUserEmail: db.prepare('UPDATE users SET email = ? WHERE id = ?'),
-  listUsers: db.prepare('SELECT id, username, avatar, verified FROM users WHERE id != ? ORDER BY username_lower'),
+  listUsers: db.prepare('SELECT id, username, avatar, verified, last_seen FROM users WHERE id != ? ORDER BY username_lower'),
   // Privacy: no directory. Only people the caller already shares a DM or a group with.
-  listKnownUsers: db.prepare(`SELECT DISTINCT u.id, u.username, u.avatar, u.verified FROM users u
+  listKnownUsers: db.prepare(`SELECT DISTINCT u.id, u.username, u.avatar, u.verified, u.last_seen FROM users u
       WHERE u.id != ?
         AND (
           u.id IN (SELECT dm_user_id FROM messages WHERE scope = 'dm' AND sender_id = ?)
@@ -145,14 +145,14 @@ const q = {
                       WHERE m2.conversation_id IN (SELECT conversation_id FROM members WHERE user_id = ?))
         )
       ORDER BY u.username_lower`),
-  searchUsers: db.prepare(`SELECT id, username, avatar, verified FROM users
+  searchUsers: db.prepare(`SELECT id, username, avatar, verified, last_seen FROM users
       WHERE id != ? AND username_lower LIKE ? ESCAPE '\\'
       ORDER BY username_lower LIMIT 20`),
   insertConversation: db.prepare('INSERT INTO conversations (type, name, owner_id, created_at) VALUES (?, ?, ?, ?)'),
   conversationById: db.prepare('SELECT * FROM conversations WHERE id = ?'),
   addMember: db.prepare('INSERT OR IGNORE INTO members (conversation_id, user_id, role, created_at) VALUES (?, ?, ?, ?)'),
   memberRow: db.prepare('SELECT * FROM members WHERE conversation_id = ? AND user_id = ?'),
-  conversationMembers: db.prepare(`SELECT u.id, u.username, u.avatar, u.verified, m.role FROM members m JOIN users u ON u.id = m.user_id
+  conversationMembers: db.prepare(`SELECT u.id, u.username, u.avatar, u.verified, u.last_seen, m.role FROM members m JOIN users u ON u.id = m.user_id
       WHERE m.conversation_id = ? ORDER BY m.role = 'owner' DESC, u.username_lower`),
   myConversations: db.prepare(`SELECT c.*, m.role FROM members m JOIN conversations c ON c.id = m.conversation_id
       WHERE m.user_id = ? ORDER BY c.id DESC`),
@@ -345,7 +345,7 @@ function serializeMessage(row) {
     body: row.body,
     image: row.image || null,
     created_at: row.created_at,
-    from: sender ? { id: sender.id, username: sender.username, avatar: sender.avatar || null, verified: !!sender.verified } : { id: row.sender_id, username: '؟' },
+    from: sender ? { id: sender.id, username: sender.username, avatar: sender.avatar || null, verified: !!sender.verified, last_seen: sender.last_seen || null } : { id: row.sender_id, username: '؟' },
     audio: row.audio || null,
     deleted: !!row.deleted,
     replyTo: row.reply_to ? replyView(row.reply_to) : null,
