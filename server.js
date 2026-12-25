@@ -533,6 +533,37 @@ app.get('/api/me', requireUser, (req, res) => res.json({ user: withDecor(req.use
 // and the last call attempts with how many sockets the callee had.
 // Owner-only diagnostic: it names other accounts' live sockets and recent calls,
 // which is nobody else's business.
+// One account, gone: its messages, memberships, reactions, blocks, decoration,
+// holds and reads. Shared by the owner's housekeeping route and by a person
+// deleting their own account.
+function deleteAccountRows(id) {
+  db.prepare('DELETE FROM messages WHERE sender_id = ?').run(id);
+  db.prepare('DELETE FROM messages WHERE scope = ? AND dm_user_id = ?').run('dm', id);
+  db.prepare('DELETE FROM reactions WHERE user_id = ?').run(id);
+  db.prepare('DELETE FROM members WHERE user_id = ?').run(id);
+  db.prepare('DELETE FROM blocks WHERE blocker_id = ? OR blocked_id = ?').run(id, id);
+  db.prepare('DELETE FROM decorations WHERE user_id = ?').run(id);
+  db.prepare('DELETE FROM id_holds WHERE user_id = ?').run(id);
+  db.prepare('DELETE FROM reads WHERE user_id = ?').run(id);
+  try { db.prepare('DELETE FROM statuses WHERE user_id = ?').run(id); } catch (e) {}
+  try { db.prepare('DELETE FROM status_views WHERE viewer_id = ?').run(id); } catch (e) {}
+  db.prepare('DELETE FROM users WHERE id = ?').run(id);
+}
+
+// A person may close their own account. Their messages go with it, so nothing
+// they wrote stays behind under their name.
+app.delete('/api/me', requireUser, (req, res) => {
+  const id = req.user.id;
+  try {
+    deleteAccountRows(id);
+  } catch (e) {
+    return res.status(500).json({ error: 'مش عارف أمسح الحساب: ' + String(e.message || e) });
+  }
+  io.emit('presence:update', { userId: id, online: false, last_seen: new Date().toISOString() });
+  res.setHeader('Set-Cookie', SESSION_COOKIE + '=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0');
+  res.json({ ok: true, id: id });
+});
+
 // Owner-only housekeeping: what accounts exist, and the ability to remove a
 // test or junk account completely. Nothing here is reachable by a normal user.
 function isOwnerAccount(user) {
@@ -573,17 +604,7 @@ app.delete('/api/admin/users/:id', optionalUser, (req, res) => {
     return res.status(403).json({ error: 'التوكن مش بيمسح حساب موثّق' });
   }
   try {
-    db.prepare('DELETE FROM messages WHERE sender_id = ?').run(id);
-    db.prepare('DELETE FROM messages WHERE scope = ? AND dm_user_id = ?').run('dm', id);
-    db.prepare('DELETE FROM reactions WHERE user_id = ?').run(id);
-    db.prepare('DELETE FROM members WHERE user_id = ?').run(id);
-    db.prepare('DELETE FROM blocks WHERE blocker_id = ? OR blocked_id = ?').run(id, id);
-    db.prepare('DELETE FROM decorations WHERE user_id = ?').run(id);
-    db.prepare('DELETE FROM id_holds WHERE user_id = ?').run(id);
-    db.prepare('DELETE FROM reads WHERE user_id = ?').run(id);
-    try { db.prepare('DELETE FROM statuses WHERE user_id = ?').run(id); } catch (e) {}
-    try { db.prepare('DELETE FROM status_views WHERE viewer_id = ?').run(id); } catch (e) {}
-    db.prepare('DELETE FROM users WHERE id = ?').run(id);
+    deleteAccountRows(id);
   } catch (e) {
     return res.status(500).json({ error: 'مش عارف أمسح الحساب: ' + String(e.message || e) });
   }
