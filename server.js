@@ -94,6 +94,9 @@ if (userColumns.indexOf('avatar') === -1) db.exec('ALTER TABLE users ADD COLUMN 
 const conversationColumns = db.prepare('PRAGMA table_info(conversations)').all().map(function (c) { return c.name; });
 if (conversationColumns.indexOf('avatar') === -1) db.exec('ALTER TABLE conversations ADD COLUMN avatar TEXT');
 if (userColumns.indexOf('last_seen') === -1) db.exec('ALTER TABLE users ADD COLUMN last_seen TEXT');
+// Who may start a conversation with me: everyone, only people I already talk to,
+// or nobody. Kept on the user row and enforced on the server, not in the app.
+if (userColumns.indexOf('msg_from') === -1) db.exec("ALTER TABLE users ADD COLUMN msg_from TEXT NOT NULL DEFAULT 'everyone'");
 // A real, server-side verified flag: any account can be marked, the client only renders it.
 if (userColumns.indexOf('verified') === -1) db.exec('ALTER TABLE users ADD COLUMN verified INTEGER NOT NULL DEFAULT 0');
 if (userColumns.indexOf('email') === -1) db.exec('ALTER TABLE users ADD COLUMN email TEXT');
@@ -138,8 +141,8 @@ db.exec(`
 const q = {
   insertUser: db.prepare('INSERT INTO users (username, username_lower, password_hash, created_at) VALUES (?, ?, ?, ?)'),
   userByName: db.prepare('SELECT * FROM users WHERE username_lower = ?'),
-  userById: db.prepare('SELECT id, username, avatar, verified, last_seen FROM users WHERE id = ?'),
-  userByEmail: db.prepare('SELECT id, username, avatar, verified, last_seen FROM users WHERE email = ?'),
+  userById: db.prepare('SELECT id, username, avatar, verified, last_seen, msg_from FROM users WHERE id = ?'),
+  userByEmail: db.prepare('SELECT id, username, avatar, verified, last_seen, msg_from FROM users WHERE email = ?'),
   setUserEmail: db.prepare('UPDATE users SET email = ? WHERE id = ?'),
   listUsers: db.prepare('SELECT id, username, avatar, verified, last_seen FROM users WHERE id != ? ORDER BY username_lower'),
   // Privacy: no directory. Only people the caller already shares a DM or a group with.
@@ -199,6 +202,9 @@ const q = {
   insertMessageAudioReply: db.prepare('INSERT INTO messages (scope, conversation_id, dm_user_id, sender_id, body, image, audio, created_at, reply_to) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'),
   setReaction: db.prepare('INSERT INTO reactions (message_id, user_id, emoji, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(message_id, user_id) DO UPDATE SET emoji = excluded.emoji'),
   clearReaction: db.prepare('DELETE FROM reactions WHERE message_id = ? AND user_id = ?'),
+  msgPref: db.prepare('SELECT msg_from AS value FROM users WHERE id = ?'),
+  setMsgFrom: db.prepare('UPDATE users SET msg_from = ? WHERE id = ?'),
+  hasTalked: db.prepare("SELECT 1 AS ok FROM messages WHERE scope = 'dm' AND ((sender_id = ? AND dm_user_id = ?) OR (sender_id = ? AND dm_user_id = ?)) LIMIT 1"),
   messageReactions: db.prepare('SELECT r.emoji, r.user_id, u.username FROM reactions r JOIN users u ON u.id = r.user_id WHERE r.message_id = ?'),
   upsertRead: db.prepare('INSERT INTO reads (chat_key, user_id, last_id, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(chat_key, user_id) DO UPDATE SET last_id = MAX(last_id, excluded.last_id), updated_at = excluded.updated_at'),
   readsFor: db.prepare('SELECT chat_key, user_id, last_id FROM reads'),
@@ -613,15 +619,40 @@ setInterval(function () {
   }
 }, 5000).unref();
 
+// Whether this account may reach that one at all: a block first, then the
+// owner's own answer to "who can message me". Returns the refusal or null.
+function reachError(userId, otherId) {
+  if (eitherBlocked(userId, otherId)) return 'مش ممكن تبعت لهذا المستخدم — فيه حظر بينكم';
+  const row = q.msgPref.get(otherId);
+  const mode = (row && row.value) || 'everyone';
+  if (mode === 'nobody') return 'مش ممكن تبعت لهذا المستخدم — بيقبلش رسايل دلوقتي';
+  if (mode === 'contacts' && !q.hasTalked.get(userId, otherId, otherId, userId)) {
+    return 'مش ممكن تبعت لهذا المستخدم — بيقبل رسايل من معارفه بس';
+  }
+  return null;
+}
+
+// Calls follow the same setting: a stranger cannot ring a phone that only takes
+// calls from people it already talks to.
+function callReachError(userId, otherId) {
+  if (eitherBlocked(userId, otherId)) return 'مش ممكن تكلم هذا المستخدم — فيه حظر بينكم';
+  const row = q.msgPref.get(otherId);
+  const mode = (row && row.value) || 'everyone';
+  if (mode === 'nobody') return 'مش ممكن تكلم هذا المستخدم — المكالمات مقفولة عنده';
+  if (mode === 'contacts' && !q.hasTalked.get(userId, otherId, otherId, userId)) {
+    return 'مش ممكن تكلم هذا المستخدم — بيقبل مكالمات من معارفه بس';
+  }
+  return null;
+}
+
 function canPost(userId, scope, id) {
   if (scope === 'public') return { ok: true };
   if (scope === 'dm') {
     const other = q.userById.get(Number(id));
     if (!other) return { error: 'المستخدم مش موجود' };
     if (other.id === userId) return { error: 'مش ممكن تبعت لنفسك' };
-    if (eitherBlocked(userId, other.id)) {
-      return { error: 'مش ممكن تبعت لهذا المستخدم — فيه حظر بينكم' };
-    }
+    const refused = reachError(userId, other.id);
+    if (refused) return { error: refused };
     return { ok: true, dmUserId: other.id };
   }
   if (scope === 'group' || scope === 'channel') {
@@ -816,6 +847,13 @@ app.patch('/api/me', requireUser, (req, res) => {
     } catch (e) {
       return res.status(409).json({ error: 'الاسم ده محجوز، جرب اسم تاني' });
     }
+  }
+  if (body.msgFrom != null) {
+    const mode = String(body.msgFrom);
+    if (['everyone', 'contacts', 'nobody'].indexOf(mode) === -1) {
+      return res.status(400).json({ error: 'اختيار غلط' });
+    }
+    q.setMsgFrom.run(mode, req.user.id);
   }
   if (body.avatar === null) {
     q.setUserAvatar.run(null, req.user.id);
@@ -1359,8 +1397,9 @@ io.on('connection', function (socket) {
   socket.on('call:invite', function (payload, ack) {
     try {
       const targetId = Number((payload || {}).to) || 0;
-      if (targetId && eitherBlocked(socket.data.userId || 0, targetId)) {
-        if (typeof ack === 'function') ack({ error: 'فيه حظر بينكم', code: 'blocked' });
+      const refused = targetId ? callReachError(socket.data.userId || 0, targetId) : null;
+      if (refused) {
+        if (typeof ack === 'function') ack({ error: refused, code: 'refused' });
         return;
       }
     } catch (e) {}
@@ -1474,8 +1513,9 @@ app.post('/api/call/invite', requireUser, (req, res) => {
   const target = q.userById.get(to);
   if (!target) return res.status(404).json({ error: 'المستخدم مش موجود', code: 'unknown-user' });
   if (to === req.user.id) return res.status(400).json({ error: 'مش ممكن تكلم نفسك', code: 'self' });
-  if (eitherBlocked(req.user.id, to)) {
-    return res.status(403).json({ error: 'مش ممكن تكلم هذا المستخدم — فيه حظر بينكم', code: 'blocked' });
+  const callRefused = callReachError(req.user.id, to);
+  if (callRefused) {
+    return res.status(403).json({ error: callRefused, code: 'refused' });
   }
   const now = Date.now();
   for (const c of Array.from(calls.values())) {
