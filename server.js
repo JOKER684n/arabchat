@@ -462,7 +462,13 @@ app.get('/api/me', requireUser, (req, res) => res.json({ user: req.user }));
 
 // Explains "the call never rang": my own socket count, live sockets per user,
 // and the last call attempts with how many sockets the callee had.
+// Owner-only diagnostic: it names other accounts' live sockets and recent calls,
+// which is nobody else's business.
 app.get('/api/call-diag', requireUser, (req, res) => {
+  const owner = String(req.user.username_lower || req.user.username || '').toLowerCase();
+  if (owner !== 'm.song' && owner !== 'arab.chat' && !req.user.verified) {
+    return res.status(403).json({ error: 'ده للأدمن بس' });
+  }
   const rooms = {};
   for (const [name, set] of io.sockets.adapter.rooms.entries()) {
     if (name.indexOf('u:') === 0) rooms[name.slice(2)] = set.size;
