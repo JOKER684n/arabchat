@@ -1161,6 +1161,84 @@ io.on('connection', function (socket) {
   });
 });
 
+/* ---------------- إشارات المكالمات عبر HTTP ---------------- */
+// The app's socket has never managed to connect on some networks, so the ring and
+// the WebRTC signalling also travel over plain HTTP: the caller posts an invite,
+// both sides poll for events, and the same call map is used underneath.
+const callEvents = new Map(); // userId -> [{n, event, data}]
+let callEventSeq = 0;
+
+function pushCallEvent(userId, event, data) {
+  const list = callEvents.get(userId) || [];
+  callEventSeq += 1;
+  list.push({ n: callEventSeq, event: event, data: data });
+  if (list.length > 40) list.shift();
+  callEvents.set(userId, list);
+  io.to('u:' + userId).emit(event, data);
+}
+
+app.post('/api/call/invite', requireUser, (req, res) => {
+  const to = Number(req.body && req.body.to) || 0;
+  const target = q.userById.get(to);
+  if (!target) return res.status(404).json({ error: 'المستخدم مش موجود', code: 'unknown-user' });
+  if (to === req.user.id) return res.status(400).json({ error: 'مش ممكن تكلم نفسك', code: 'self' });
+  const now = Date.now();
+  for (const c of Array.from(calls.values())) {
+    if (c.state !== 'ended' && (c.from === req.user.id || c.to === req.user.id)) {
+      if (c.state === 'ringing' && now - c.startedAt > CALL_RING_MS) {
+        calls.delete(c.id);
+        c.state = 'ended';
+        continue;
+      }
+      return res.status(409).json({ error: 'فيه مكالمة شغالة بالفعل', code: 'busy' });
+    }
+  }
+  const callId = 'c-' + now.toString(36) + '-' + Math.random().toString(36).slice(2, 7);
+  const call = { id: callId, from: req.user.id, fromName: req.user.username, to: to, toName: target.username, state: 'ringing', startedAt: now };
+  calls.set(callId, call);
+  const room = io.sockets.adapter.rooms.get('u:' + to);
+  const targetSockets = room ? room.size : 0;
+  pushCallEvent(to, 'call:incoming', { callId: callId, from: call.from, fromName: call.fromName });
+  rememberCall({ at: new Date().toISOString(), from: call.from, to: to, callId: callId, targetSockets: targetSockets, result: 'ringing-http' });
+  res.json({ callId: callId, targetSockets: targetSockets });
+});
+
+app.get('/api/call/events', requireUser, (req, res) => {
+  const since = Number(req.query && req.query.since) || 0;
+  const list = (callEvents.get(req.user.id) || []).filter(function (e) { return e.n > since; });
+  res.json({ events: list, now: callEventSeq });
+});
+
+function callAction(kind, req, res) {
+  const call = calls.get(String(req.body && req.body.callId));
+  if (!call) return res.status(404).json({ error: 'المكالمة مش موجودة', code: 'gone' });
+  if (call.from !== req.user.id && call.to !== req.user.id) return res.status(403).json({ error: 'مش من حقك', code: 'forbidden' });
+  const other = call.from === req.user.id ? call.to : call.from;
+  if (kind === 'accept') {
+    if (call.to !== req.user.id) return res.status(403).json({ error: 'مش من حقك', code: 'forbidden' });
+    call.state = 'active';
+    call.acceptedAt = Date.now();
+    pushCallEvent(other, 'call:accepted', { callId: call.id });
+  } else if (kind === 'reject') {
+    calls.delete(call.id);
+    call.state = 'ended';
+    pushCallEvent(other, 'call:rejected', { callId: call.id });
+  } else if (kind === 'hangup') {
+    calls.delete(call.id);
+    call.state = 'ended';
+    pushCallEvent(other, 'call:ended', { callId: call.id, reason: 'hangup' });
+  } else if (kind === 'signal') {
+    if (call.state === 'ended') return res.status(409).json({ error: 'المكالمة خلصت', code: 'ended' });
+    pushCallEvent(other, 'call:signal', { callId: call.id, data: req.body && req.body.data });
+  }
+  res.json({ ok: true });
+}
+
+app.post('/api/call/accept', requireUser, function (req, res) { callAction('accept', req, res); });
+app.post('/api/call/reject', requireUser, function (req, res) { callAction('reject', req, res); });
+app.post('/api/call/hangup', requireUser, function (req, res) { callAction('hangup', req, res); });
+app.post('/api/call/signal', requireUser, function (req, res) { callAction('signal', req, res); });
+
 /* ---------------- تحميل تطبيق الأندرويد ---------------- */
 const APP_APK = path.join(DATA_DIR, 'app.apk');
 app.get('/app.apk', function (req, res) {
