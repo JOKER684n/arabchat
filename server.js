@@ -109,7 +109,6 @@ if (messageColumns.indexOf('read_at') === -1) db.exec('ALTER TABLE messages ADD 
 db.exec('CREATE INDEX IF NOT EXISTS idx_messages_unread ON messages (dm_user_id, sender_id, read_at)');
 if (conversationColumns.indexOf('username') === -1) db.exec('ALTER TABLE conversations ADD COLUMN username TEXT');
 if (conversationColumns.indexOf('invite_token') === -1) db.exec('ALTER TABLE conversations ADD COLUMN invite_token TEXT');
-if (conversationColumns.indexOf('description') === -1) db.exec('ALTER TABLE conversations ADD COLUMN description TEXT');
 if (conversationColumns.indexOf('locked') === -1) db.exec('ALTER TABLE conversations ADD COLUMN locked INTEGER NOT NULL DEFAULT 0');
 db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_conversations_username ON conversations (username) WHERE username IS NOT NULL');
 db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_conversations_invite ON conversations (invite_token) WHERE invite_token IS NOT NULL');
@@ -201,8 +200,6 @@ const q = {
   conversationByInvite: db.prepare('SELECT * FROM conversations WHERE invite_token = ?'),
   setConversationUsername: db.prepare('UPDATE conversations SET username = ? WHERE id = ?'),
   setConversationInvite: db.prepare('UPDATE conversations SET invite_token = ? WHERE id = ?'),
-  setConversationDescription: db.prepare('UPDATE conversations SET description = ? WHERE id = ?'),
-  conversationPostCount: db.prepare('SELECT COUNT(*) AS n FROM messages WHERE conversation_id = ?'),
   setConversationLocked: db.prepare('UPDATE conversations SET locked = ? WHERE id = ?'),
   setConversationOwner: db.prepare('UPDATE conversations SET owner_id = ? WHERE id = ?'),
   deleteConversation: db.prepare('DELETE FROM conversations WHERE id = ?'),
@@ -465,10 +462,6 @@ function conversationView(row) {
     avatar: row.avatar || null,
     username: row.username || null,
     inviteToken: row.invite_token || null,
-    inviteUrl: row.invite_token ? (PUBLIC_BASE + '/g/' + row.invite_token) : null,
-    description: row.description || null,
-    createdAt: row.created_at || null,
-    postCount: q.conversationPostCount.get(row.id).n,
     locked: !!row.locked,
     members: members,
     role: row.role
@@ -784,10 +777,6 @@ app.patch('/api/conversations/:id', requireUser, (req, res) => {
     const name = cleanText(body.name, 40);
     if (name.length < 2) return res.status(400).json({ error: 'الاسم قصير جداً' });
     q.setConversationName.run(name, m.conv.id);
-  }
-  if (body.description != null) {
-    const desc = cleanText(body.description, 200);
-    q.setConversationDescription.run(desc || null, m.conv.id);
   }
   if (body.avatar === null) {
     q.setConversationAvatar.run(null, m.conv.id);
@@ -1467,82 +1456,6 @@ app.get('/auth/google/callback', async (req, res) => {
     res.redirect(PUBLIC_BASE + '/auth/done?sid=' + encodeURIComponent(sid));
   } catch (e) {
     return fail('حصلت مشكلة في تسجيل الدخول بجوجل');
-  }
-});
-
-/* ---------------- تسجيل الدخول بجوجل من داخل التطبيق ----------------
-   The app's own account sheet (Credential Manager) hands back a Google ID token.
-   Verify it against Google's published keys with the audience of this build's
-   Android client, then hand back the same session the app already uses. */
-const GOOGLE_ANDROID_CLIENT_IDS = String(
-  process.env.GOOGLE_ANDROID_CLIENT_IDS ||
-  '96187038474-1v5tg2kbraqoi7ntarhr0srev4n5gkee.apps.googleusercontent.com,' +
-  '96187038474-vb36nm0e7iup54o2tq0dalm0tseona33.apps.googleusercontent.com'
-).split(',').map(function (v) { return v.trim(); }).filter(Boolean);
-
-let googleKeysCache = { at: 0, keys: [] };
-
-async function googleKeys() {
-  if (googleKeysCache.keys.length && Date.now() - googleKeysCache.at < 3600 * 1000) return googleKeysCache.keys;
-  const r = await fetch('https://www.googleapis.com/oauth2/v3/certs');
-  const j = await r.json().catch(function () { return {}; });
-  googleKeysCache = { at: Date.now(), keys: Array.isArray(j.keys) ? j.keys : [] };
-  return googleKeysCache.keys;
-}
-
-function b64urlToBuffer(part) {
-  return Buffer.from(String(part).replace(/-/g, '+').replace(/_/g, '/'), 'base64');
-}
-
-async function verifyGoogleIdToken(idToken) {
-  const parts = String(idToken || '').split('.');
-  if (parts.length !== 3) throw new Error('bad token');
-  const header = JSON.parse(b64urlToBuffer(parts[0]).toString('utf8'));
-  if (header.alg !== 'RS256') throw new Error('bad alg');
-  const keys = await googleKeys();
-  const jwk = keys.find(function (k) { return k.kid === header.kid; });
-  if (!jwk) throw new Error('unknown key');
-  const key = crypto.createPublicKey({ key: jwk, format: 'jwk' });
-  const signed = Buffer.from(parts[0] + '.' + parts[1]);
-  if (!crypto.verify('RSA-SHA256', signed, key, b64urlToBuffer(parts[2]))) throw new Error('bad signature');
-  const claims = JSON.parse(b64urlToBuffer(parts[1]).toString('utf8'));
-  if (claims.iss !== 'accounts.google.com' && claims.iss !== 'https://accounts.google.com') throw new Error('bad issuer');
-  if (GOOGLE_ANDROID_CLIENT_IDS.indexOf(String(claims.aud)) === -1) throw new Error('bad audience');
-  if (Number(claims.exp) * 1000 < Date.now()) throw new Error('expired');
-  if (claims.email_verified === false) throw new Error('email not verified');
-  return claims;
-}
-
-app.post('/api/auth/google-token', async function (req, res) {
-  try {
-    const idToken = String((req.body || {}).idToken || '');
-    if (!idToken) return res.status(400).json({ error: 'التوكن مش موجود' });
-    const claims = await verifyGoogleIdToken(idToken);
-    const email = String(claims.email || '').toLowerCase();
-    if (!email) return res.status(400).json({ error: 'مفيش إيميل في حساب جوجل' });
-    let user = q.userByEmail.get(email);
-    if (!user) {
-      const base = (email.split('@')[0] || 'user').replace(/[^\p{L}\p{N}_.-]/gu, '').slice(0, 20) || 'user';
-      let name = base;
-      let n = 1;
-      while (q.userByName.get(name.toLowerCase())) { n += 1; name = base + n; }
-      const info = q.insertUser.run(name, name.toLowerCase(), hashPassword(crypto.randomBytes(24).toString('hex')), new Date().toISOString());
-      const id = Number(info.lastInsertRowid);
-      q.setUserEmail.run(email, id);
-      user = q.userById.get(id);
-      if (claims.name && user) {
-        try { db.prepare('UPDATE users SET display_name = ? WHERE id = ?').run(String(claims.name).slice(0, 40), id); } catch (e) {}
-      }
-    }
-    if (!user) return res.status(500).json({ error: 'تعذر إنشاء الحساب' });
-    const sid = makeSession(user.id);
-    res.setHeader('Set-Cookie', cookieForSession(sid, isSecure(req)));
-    return res.json({
-      sid: sid,
-      user: { id: user.id, username: user.username, avatar: user.avatar || null, verified: !!user.verified }
-    });
-  } catch (e) {
-    return res.status(401).json({ error: 'جوجل رفض التحقق' });
   }
 });
 
