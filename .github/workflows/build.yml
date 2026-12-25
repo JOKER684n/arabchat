@@ -47,22 +47,22 @@ jobs:
         working-directory: native
         run: flutter build apk --release --target-platform android-arm64
 
-      - name: Collect APK
+      - name: Collect main APK
         run: |
           ls -la native/build/app/outputs/flutter-apk/
           cp native/build/app/outputs/flutter-apk/*.apk ./arabchat-${{ github.run_number }}.apk
           sha256sum ./arabchat-${{ github.run_number }}.apk
 
-      # The side-by-side test app: own applicationId, own data, label "ArabChat Test".
-      # It exists only in this workflow, never in the normal release path.
       - name: Build test-variant APK (unsigned)
-        run: |
-          echo "testVariant=true" >> native/android/gradle.properties
-          cd native && flutter build apk --release --target-platform android-arm64
-          cp build/app/outputs/flutter-apk/app-release.apk ../arabchat-test-${{ github.run_number }}.apk
-          sha256sum ../arabchat-test-${{ github.run_number }}.apk
+        working-directory: native
+        run: flutter build apk --release --target-platform android-arm64 -PtestVariant=true
 
-      - name: Publish APK as release asset
+      - name: Collect test APK
+        run: |
+          cp native/build/app/outputs/flutter-apk/*.apk ./arabchat-test-${{ github.run_number }}.apk
+          sha256sum ./arabchat-test-${{ github.run_number }}.apk
+
+      - name: Publish APKs as release assets
         uses: softprops/action-gh-release@v2
         with:
           tag_name: build-${{ github.run_number }}
