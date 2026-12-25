@@ -550,6 +550,48 @@ function saveAudioDataUrl(dataUrl) {
   return '/uploads/' + name;
 }
 
+/* ---------------- رفع مستند ---------------- */
+// A document is uploaded first, then the message carries its public link as
+// plain text ("📎 name (size) — url") so every client shows something readable.
+const FILE_TYPES = {
+  'application/pdf': 'pdf',
+  'application/msword': 'doc',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'docx',
+  'application/vnd.ms-excel': 'xls',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'xlsx',
+  'application/vnd.ms-powerpoint': 'ppt',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation': 'pptx',
+  'text/plain': 'txt',
+  'text/csv': 'csv',
+  'application/zip': 'zip',
+  'application/rtf': 'rtf',
+  'audio/mpeg': 'mp3',
+  'audio/mp4': 'm4a',
+  'audio/ogg': 'ogg',
+  'audio/wav': 'wav',
+  'video/mp4': 'mp4',
+  'image/jpeg': 'jpg',
+  'image/png': 'png',
+  'image/webp': 'webp',
+  'image/gif': 'gif'
+};
+
+app.post('/api/upload', requireUser, (req, res) => {
+  const body = req.body || {};
+  const mime = String(body.mime || '').toLowerCase().split(';')[0].trim();
+  const ext = FILE_TYPES[mime];
+  if (!ext) return res.status(400).json({ error: 'نوع الملف ده مش مدعوم' });
+  const match = /^data:[^,]*;base64,([A-Za-z0-9+/=]+)$/.exec(String(body.data || ''));
+  if (!match) return res.status(400).json({ error: 'الملف مش مقروء' });
+  const buffer = Buffer.from(match[1], 'base64');
+  if (!buffer.length) return res.status(400).json({ error: 'الملف فاضي' });
+  if (buffer.length > 4 * 1024 * 1024) return res.status(413).json({ error: 'الملف كبير — الحد 4 ميجا' });
+  const stored = crypto.randomBytes(16).toString('hex') + '.' + ext;
+  fs.writeFileSync(path.join(UPLOAD_DIR, stored), buffer);
+  const original = cleanText(body.name, 120) || ('file.' + ext);
+  res.json({ url: '/uploads/' + stored, name: original, size: buffer.length, mime: mime });
+});
+
 function roomsFor(message) {
   if (message.scope === 'public') return ['public'];
   if (message.scope === 'dm') return ['u:' + message.from.id, 'u:' + message.dmUserId];
