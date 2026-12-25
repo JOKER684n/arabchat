@@ -125,6 +125,19 @@ const q = {
   userByName: db.prepare('SELECT * FROM users WHERE username_lower = ?'),
   userById: db.prepare('SELECT id, username, avatar FROM users WHERE id = ?'),
   listUsers: db.prepare('SELECT id, username, avatar FROM users WHERE id != ? ORDER BY username_lower'),
+  // Privacy: no directory. Only people the caller already shares a DM or a group with.
+  listKnownUsers: db.prepare(`SELECT DISTINCT u.id, u.username, u.avatar FROM users u
+      WHERE u.id != ?
+        AND (
+          u.id IN (SELECT dm_user_id FROM messages WHERE scope = 'dm' AND sender_id = ?)
+          OR u.id IN (SELECT sender_id FROM messages WHERE scope = 'dm' AND dm_user_id = ?)
+          OR u.id IN (SELECT m2.user_id FROM members m2
+                      WHERE m2.conversation_id IN (SELECT conversation_id FROM members WHERE user_id = ?))
+        )
+      ORDER BY u.username_lower`),
+  searchUsers: db.prepare(`SELECT id, username, avatar FROM users
+      WHERE id != ? AND username_lower LIKE ? ESCAPE '\\'
+      ORDER BY username_lower LIMIT 20`),
   insertConversation: db.prepare('INSERT INTO conversations (type, name, owner_id, created_at) VALUES (?, ?, ?, ?)'),
   conversationById: db.prepare('SELECT * FROM conversations WHERE id = ?'),
   addMember: db.prepare('INSERT OR IGNORE INTO members (conversation_id, user_id, role, created_at) VALUES (?, ?, ?, ?)'),
@@ -368,7 +381,32 @@ app.post('/api/logout', (req, res) => {
 
 app.get('/api/me', requireUser, (req, res) => res.json({ user: req.user }));
 
-app.get('/api/users', requireUser, (req, res) => res.json({ users: q.listUsers.all(req.user.id) }));
+// Explains "the call never rang": my own socket count, live sockets per user,
+// and the last call attempts with how many sockets the callee had.
+app.get('/api/call-diag', requireUser, (req, res) => {
+  const rooms = {};
+  for (const [name, set] of io.sockets.adapter.rooms.entries()) {
+    if (name.indexOf('u:') === 0) rooms[name.slice(2)] = set.size;
+  }
+  res.json({
+    user: req.user.id,
+    mySockets: rooms[String(req.user.id)] || 0,
+    usersOnline: Object.keys(rooms).length,
+    rooms: rooms,
+    calls: callLog.slice(-25)
+  });
+});
+
+app.get('/api/users', requireUser, (req, res) => {
+  // No query: only people this account already talks to. Two or more characters
+  // search a username; shorter input returns nothing, so the user base cannot be
+  // walked one letter at a time.
+  const raw = String((req.query && req.query.q) || '').trim().toLowerCase();
+  if (!raw) return res.json({ users: q.listKnownUsers.all(req.user.id, req.user.id, req.user.id, req.user.id) });
+  if (raw.length < 2) return res.json({ users: [] });
+  const like = '%' + raw.replace(/[\\%_]/g, '') + '%';
+  return res.json({ users: q.searchUsers.all(req.user.id, like) });
+});
 
 /* ---------------- المحادثات ---------------- */
 function conversationView(row) {
@@ -936,6 +974,44 @@ app.post('/api/statuses/:id/view', requireUser, (req, res) => {
 const server = http.createServer(app);
 const io = new Server(server);
 
+/* ---------------- المكالمات الصوتية ---------------- */
+// Ring state lives in memory. A ringing call that nobody answers, rejects or
+// hangs up must not block the caller forever, so it expires.
+const calls = new Map();
+const callLog = [];
+const CALL_RING_MS = 45000;
+const CALL_MAX_MS = 4 * 60 * 60 * 1000;
+
+function rememberCall(entry) {
+  callLog.push(entry);
+  if (callLog.length > 60) callLog.shift();
+}
+
+function otherSide(call, uid) {
+  return call.from === uid ? call.to : call.from;
+}
+
+function sweepCalls() {
+  const now = Date.now();
+  for (const c of Array.from(calls.values())) {
+    if (c.state === 'ended') { calls.delete(c.id); continue; }
+    const age = now - c.startedAt;
+    if (c.state === 'ringing' && age > CALL_RING_MS) {
+      calls.delete(c.id);
+      c.state = 'ended';
+      io.to('u:' + c.from).emit('call:ended', { callId: c.id, reason: 'no-answer' });
+      io.to('u:' + c.to).emit('call:ended', { callId: c.id, reason: 'missed' });
+      rememberCall({ at: new Date().toISOString(), from: c.from, to: c.to, callId: c.id, result: 'no-answer' });
+    } else if (c.state === 'active' && age > CALL_MAX_MS) {
+      calls.delete(c.id);
+      c.state = 'ended';
+      io.to('u:' + c.from).emit('call:ended', { callId: c.id, reason: 'timeout' });
+      io.to('u:' + c.to).emit('call:ended', { callId: c.id, reason: 'timeout' });
+    }
+  }
+}
+setInterval(sweepCalls, 15000);
+
 io.use(function (socket, next) {
   const session = readSession(parseCookies(socket.handshake.headers.cookie)[SESSION_COOKIE]);
   if (!session) return next(new Error('unauthorized'));
@@ -993,6 +1069,95 @@ io.on('connection', function (socket) {
     if (!q.memberRow.get(conv.id, socket.user.id)) return typeof ack === 'function' && ack({ error: 'انت مش عضو هنا' });
     socket.join('c:' + conv.id);
     if (typeof ack === 'function') ack({ ok: true });
+  });
+
+  socket.on('call:invite', function (payload, ack) {
+    if (typeof ack !== 'function') ack = function () {};
+    const to = Number(payload && payload.to) || 0;
+    const target = q.userById.get(to);
+    if (!target) {
+      rememberCall({ at: new Date().toISOString(), from: socket.user.id, to: to, result: 'unknown-user' });
+      return ack({ error: 'المستخدم مش موجود', code: 'unknown-user' });
+    }
+    if (to === socket.user.id) {
+      rememberCall({ at: new Date().toISOString(), from: socket.user.id, to: to, result: 'self' });
+      return ack({ error: 'مش ممكن تكلم نفسك', code: 'self' });
+    }
+    const now = Date.now();
+    for (const c of Array.from(calls.values())) {
+      if (c.state !== 'ended' && (c.from === socket.user.id || c.to === socket.user.id)) {
+        if (c.state === 'ringing' && now - c.startedAt > CALL_RING_MS) {
+          calls.delete(c.id);
+          c.state = 'ended';
+          continue;
+        }
+        rememberCall({ at: new Date().toISOString(), from: socket.user.id, to: to, result: 'busy' });
+        return ack({ error: 'فيه مكالمة شغالة بالفعل', code: 'busy' });
+      }
+    }
+    const callId = 'c-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7);
+    const call = {
+      id: callId,
+      from: socket.user.id,
+      fromName: socket.user.username,
+      to: to,
+      toName: target.username,
+      state: 'ringing',
+      startedAt: now,
+    };
+    calls.set(callId, call);
+    const room = io.sockets.adapter.rooms.get('u:' + to);
+    const targetSockets = room ? room.size : 0;
+    io.to('u:' + to).emit('call:incoming', { callId: callId, from: call.from, fromName: call.fromName });
+    rememberCall({ at: new Date().toISOString(), from: call.from, to: to, callId: callId, targetSockets: targetSockets, result: 'ringing' });
+    console.log('[call:invite] from=' + call.from + ' to=' + to + ' targetSockets=' + targetSockets + ' callId=' + callId);
+    ack({ callId: callId, targetSockets: targetSockets });
+  });
+
+  socket.on('call:accept', function (payload) {
+    const call = calls.get(String(payload && payload.callId));
+    if (!call || call.state === 'ended') return;
+    if (call.to !== socket.user.id) return;
+    call.state = 'active';
+    call.acceptedAt = Date.now();
+    io.to('u:' + call.from).emit('call:accepted', { callId: call.id });
+    rememberCall({ at: new Date().toISOString(), from: call.from, to: call.to, callId: call.id, result: 'accepted' });
+  });
+
+  socket.on('call:reject', function (payload) {
+    const call = calls.get(String(payload && payload.callId));
+    if (!call || call.state === 'ended') return;
+    if (call.to !== socket.user.id && call.from !== socket.user.id) return;
+    calls.delete(call.id);
+    call.state = 'ended';
+    io.to('u:' + otherSide(call, socket.user.id)).emit('call:rejected', { callId: call.id });
+  });
+
+  socket.on('call:hangup', function (payload) {
+    const call = calls.get(String(payload && payload.callId));
+    if (!call) return;
+    calls.delete(call.id);
+    call.state = 'ended';
+    io.to('u:' + otherSide(call, socket.user.id)).emit('call:ended', { callId: call.id });
+  });
+
+  socket.on('call:signal', function (payload) {
+    const call = calls.get(String(payload && payload.callId));
+    if (!call || call.state === 'ended') return;
+    if (call.from !== socket.user.id && call.to !== socket.user.id) return;
+    io.to('u:' + otherSide(call, socket.user.id)).emit('call:signal', {
+      callId: call.id,
+      data: payload && payload.data,
+    });
+  });
+
+  socket.on('disconnect', function () {
+    for (const call of Array.from(calls.values())) {
+      if (call.from !== socket.user.id && call.to !== socket.user.id) continue;
+      calls.delete(call.id);
+      call.state = 'ended';
+      io.to('u:' + otherSide(call, socket.user.id)).emit('call:ended', { callId: call.id });
+    }
   });
 });
 
