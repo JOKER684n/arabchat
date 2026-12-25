@@ -110,6 +110,7 @@ db.exec('CREATE INDEX IF NOT EXISTS idx_messages_unread ON messages (dm_user_id,
 if (conversationColumns.indexOf('username') === -1) db.exec('ALTER TABLE conversations ADD COLUMN username TEXT');
 if (conversationColumns.indexOf('invite_token') === -1) db.exec('ALTER TABLE conversations ADD COLUMN invite_token TEXT');
 if (conversationColumns.indexOf('description') === -1) db.exec('ALTER TABLE conversations ADD COLUMN description TEXT');
+if (conversationColumns.indexOf('is_public') === -1) db.exec('ALTER TABLE conversations ADD COLUMN is_public INTEGER NOT NULL DEFAULT 0');
 if (conversationColumns.indexOf('locked') === -1) db.exec('ALTER TABLE conversations ADD COLUMN locked INTEGER NOT NULL DEFAULT 0');
 db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_conversations_username ON conversations (username) WHERE username IS NOT NULL');
 db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_conversations_invite ON conversations (invite_token) WHERE invite_token IS NOT NULL');
@@ -162,8 +163,11 @@ const q = {
       WHERE m.conversation_id = ? ORDER BY m.role = 'owner' DESC, u.username_lower`),
   myConversations: db.prepare(`SELECT c.*, m.role FROM members m JOIN conversations c ON c.id = m.conversation_id
       WHERE m.user_id = ? ORDER BY c.id DESC`),
+  // Explore shows public channels only. Groups are never listed to non-members:
+  // you get into a group through an invite, not by finding it.
   discoverConversations: db.prepare(`SELECT c.* FROM conversations c
-      WHERE NOT EXISTS (SELECT 1 FROM members m WHERE m.conversation_id = c.id AND m.user_id = ?)
+      WHERE c.type = 'channel' AND c.is_public = 1
+        AND NOT EXISTS (SELECT 1 FROM members m WHERE m.conversation_id = c.id AND m.user_id = ?)
       ORDER BY c.id DESC`),
   insertMessage: db.prepare('INSERT INTO messages (scope, conversation_id, dm_user_id, sender_id, body, image, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'),
   messageById: db.prepare('SELECT * FROM messages WHERE id = ?'),
@@ -478,9 +482,9 @@ app.get('/api/users', requireUser, (req, res) => {
   // walked one letter at a time.
   const raw = String((req.query && req.query.q) || '').trim().toLowerCase();
   if (!raw) return res.json({ users: q.listKnownUsers.all(req.user.id, req.user.id, req.user.id, req.user.id) });
-  if (raw.length < 2) return res.json({ users: [] });
-  const like = '%' + raw.replace(/[\\%_]/g, '') + '%';
-  return res.json({ users: q.searchUsers.all(req.user.id, like) });
+  // No directory and no name search: a stranger cannot be found by typing a name.
+  // Finding a person by their exact ArabChat ID or phone comes with that feature.
+  return res.json({ users: [] });
 });
 
 /* ---------------- المحادثات ---------------- */
@@ -523,7 +527,8 @@ app.get('/api/conversations', requireUser, (req, res) => {
     });
   };
   res.json({
-    users: withPresence(q.listUsers.all(req.user.id)),
+    // Only people this account actually has a DM or a shared group with.
+    users: withPresence(q.listKnownUsers.all(req.user.id, req.user.id, req.user.id, req.user.id)),
     groups: mine.filter(function (c) { return c.type === 'group'; }),
     channels: mine.filter(function (c) { return c.type === 'channel'; }),
     discover: discover
@@ -613,7 +618,9 @@ function canPost(userId, scope, id) {
     if (scope === 'group' && conv.locked && member.role !== 'owner' && member.role !== 'admin') {
       return { error: 'المجموعة مقفولة — المشرفين بس اللي بيبعتوا' };
     }
-    if (scope === 'channel' && member.role !== 'owner') return { error: 'القناة دي للقراءة بس، صاحبها اللي بينشر' };
+    if (scope === 'channel' && member.role !== 'owner' && member.role !== 'admin') {
+      return { error: 'القناة دي للقراءة بس — صاحبها والمشرفين بس اللي بينشروا' };
+    }
     return { ok: true, conversationId: conv.id };
   }
   return { error: 'نوع الرسالة غلط' };
@@ -701,7 +708,9 @@ app.get('/api/overview', requireUser, (req, res) => {
     const row = q.convLatest.get(conv.type, conv.id, 1);
     if (row) last[conv.type + ':' + conv.id] = serializeMessage(row);
   });
-  q.listUsers.all(req.user.id).forEach(function (user) {
+  // Only the people this account actually talks to, so the overview cannot be
+  // used to enumerate the user base either.
+  q.listKnownUsers.all(req.user.id, req.user.id, req.user.id, req.user.id).forEach(function (user) {
     const row = q.dmLatest.get(req.user.id, user.id, user.id, req.user.id, 1);
     if (row) last['dm:' + user.id] = serializeMessage(row);
   });
@@ -833,6 +842,11 @@ app.patch('/api/conversations/:id', requireUser, (req, res) => {
     const name = cleanText(body.name, 40);
     if (name.length < 2) return res.status(400).json({ error: 'الاسم قصير جداً' });
     q.setConversationName.run(name, m.conv.id);
+  }
+  if (body.isPublic != null) {
+    if (m.conv.type !== 'channel') return res.status(400).json({ error: 'الظهور في استكشف للقنوات بس' });
+    if (m.role !== 'owner') return res.status(403).json({ error: 'صاحب القناة بس' });
+    db.prepare('UPDATE conversations SET is_public = ? WHERE id = ?').run(body.isPublic ? 1 : 0, m.conv.id);
   }
   if (body.description != null) {
     const desc = cleanText(body.description, 200);
@@ -1121,7 +1135,9 @@ function saveImageDataUrl(dataUrl) {
 app.get('/api/statuses', requireUser, (req, res) => {
   const cutoff = new Date(Date.now() - STATUS_TTL_MS).toISOString();
   q.deleteOldStatuses.run(cutoff);
-  const rows = q.activeStatuses.all(cutoff);
+  const known = new Set(q.listKnownUsers.all(req.user.id, req.user.id, req.user.id, req.user.id).map(function (u) { return u.id; }));
+  known.add(req.user.id);
+  const rows = q.activeStatuses.all(cutoff).filter(function (r) { return known.has(r.user_id); });
   const byUser = new Map();
   rows.forEach(function (row) {
     if (!byUser.has(row.user_id)) {
