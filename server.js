@@ -118,6 +118,9 @@ if (conversationColumns.indexOf('locked') === -1) db.exec('ALTER TABLE conversat
 db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_conversations_username ON conversations (username) WHERE username IS NOT NULL');
 db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_conversations_invite ON conversations (invite_token) WHERE invite_token IS NOT NULL');
 db.exec('CREATE TABLE IF NOT EXISTS blocks (blocker_id INTEGER NOT NULL REFERENCES users(id), blocked_id INTEGER NOT NULL REFERENCES users(id), created_at TEXT NOT NULL, PRIMARY KEY (blocker_id, blocked_id))');
+// A changed ID stays with its old owner for a while: nobody else can take it
+// the same day he lets it go.
+db.exec('CREATE TABLE IF NOT EXISTS id_holds (username_lower TEXT PRIMARY KEY, user_id INTEGER NOT NULL, until TEXT NOT NULL)');
 db.prepare('SELECT id FROM conversations WHERE invite_token IS NULL').all().forEach(function (row) {
   db.prepare('UPDATE conversations SET invite_token = ? WHERE id = ?').run(crypto.randomBytes(6).toString('hex'), row.id);
 });
@@ -203,6 +206,9 @@ const q = {
   setReaction: db.prepare('INSERT INTO reactions (message_id, user_id, emoji, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(message_id, user_id) DO UPDATE SET emoji = excluded.emoji'),
   clearReaction: db.prepare('DELETE FROM reactions WHERE message_id = ? AND user_id = ?'),
   msgPref: db.prepare('SELECT msg_from AS value FROM users WHERE id = ?'),
+  idHold: db.prepare('SELECT user_id, until FROM id_holds WHERE username_lower = ?'),
+  setIdHold: db.prepare('INSERT INTO id_holds (username_lower, user_id, until) VALUES (?, ?, ?) ON CONFLICT(username_lower) DO UPDATE SET user_id = excluded.user_id, until = excluded.until'),
+  dropIdHold: db.prepare('DELETE FROM id_holds WHERE username_lower = ?'),
   setMsgFrom: db.prepare('UPDATE users SET msg_from = ? WHERE id = ?'),
   hasTalked: db.prepare("SELECT 1 AS ok FROM messages WHERE scope = 'dm' AND ((sender_id = ? AND dm_user_id = ?) OR (sender_id = ? AND dm_user_id = ?)) LIMIT 1"),
   messageReactions: db.prepare('SELECT r.emoji, r.user_id, u.username FROM reactions r JOIN users u ON u.id = r.user_id WHERE r.message_id = ?'),
@@ -356,6 +362,27 @@ function cleanText(value, max) {
   return String(value == null ? '' : value).trim().slice(0, max);
 }
 
+// An ArabChat ID is the account's username, so its rules live in one place:
+// what the service keeps for itself, and what is still on hold because its
+// owner changed it recently.
+const RESERVED_IDS = ['admin', 'administrator', 'support', 'help', 'arabchat', 'arab.chat', 'arab_chat',
+  'system', 'official', 'owner', 'me', 'all', 'public', 'settings', 'security', 'root', 'mod', 'moderator',
+  'ادارة', 'الدعم', 'دعم', 'المطور', 'مسؤول'];
+const ID_HOLD_DAYS = 30;
+
+function idError(username, userId) {
+  const lower = String(username || '').toLowerCase();
+  if (RESERVED_IDS.indexOf(lower) !== -1) return 'المعرف ده محجوز للتطبيق — اختار غيره';
+  const hold = q.idHold.get(lower);
+  if (hold && hold.user_id !== userId) {
+    const until = new Date(hold.until);
+    if (until.getTime() > Date.now()) {
+      return 'المعرف ده متوقف لحد ' + until.toISOString().slice(0, 10) + ' — صاحبه غيّره قريب';
+    }
+  }
+  return null;
+}
+
 function validateBody(body, hasImage) {
   const text = typeof body === 'string' ? body.trim() : '';
   if (!text && !hasImage) return 'الرسالة فاضية';
@@ -413,6 +440,8 @@ app.post('/api/register', (req, res) => {
   const error = validateCredentials(username, password);
   if (error) return res.status(400).json({ error });
   const lower = username.toLowerCase();
+  const reserved = idError(username, 0);
+  if (reserved) return res.status(409).json({ error: reserved });
   if (q.userByName.get(lower)) return res.status(409).json({ error: 'الاسم ده محجوز، جرب اسم تاني' });
   let info;
   try {
@@ -840,12 +869,24 @@ app.patch('/api/me', requireUser, (req, res) => {
     const username = cleanText(body.username, 24);
     if (username.length < 2) return res.status(400).json({ error: 'الاسم قصير جداً' });
     const lower = username.toLowerCase();
+    const reserved = idError(username, req.user.id);
+    if (reserved) return res.status(409).json({ error: reserved });
     const existing = q.userByName.get(lower);
     if (existing && existing.id !== req.user.id) return res.status(409).json({ error: 'الاسم ده محجوز، جرب اسم تاني' });
+    const previous = String(req.user.username_lower || req.user.username || '').toLowerCase();
     try {
       q.setUserName.run(username, lower, req.user.id);
     } catch (e) {
       return res.status(409).json({ error: 'الاسم ده محجوز، جرب اسم تاني' });
+    }
+    // The name he just let go stays his for a while, so nobody can grab it and
+    // pretend to be him the same day.
+    if (previous && previous !== lower) {
+      const until = new Date(Date.now() + ID_HOLD_DAYS * 24 * 60 * 60 * 1000).toISOString();
+      try {
+        q.setIdHold.run(previous, req.user.id, until);
+        q.dropIdHold.run(lower);
+      } catch (e) {}
     }
   }
   if (body.msgFrom != null) {
