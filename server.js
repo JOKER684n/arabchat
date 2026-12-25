@@ -670,7 +670,7 @@ app.get('/api/messages', requireUser, (req, res) => {
       const now = new Date().toISOString();
       const changed = q.markDeliveredDm.run(now, req.user.id, other.id);
       if (changed && changed.changes > 0) {
-        io.to('u:' + other.id).emit('message:delivered', { scope: 'dm', id: req.user.id, by: req.user.id, at: now });
+        io.to('u:' + other.id).emit('message:delivered', { key: 'dm:' + req.user.id, scope: 'dm', id: req.user.id, by: req.user.id, at: now });
       }
     } catch (e) {}
     return res.json({ messages: rows.map(serializeMessage) });
@@ -714,6 +714,16 @@ app.post('/api/messages', requireUser, (req, res) => {
   const message = saveMessage(req.user.id, scope, check, String((req.body && req.body.body) || '').trim(), image, replyTo, audio);
   roomsFor(message).forEach(function (room) { io.to(room).emit('message:new', message); });
   res.json({ message });
+});
+
+// One number per chat, so a badge is the real unread count and not a guess.
+app.get('/api/unread', requireUser, (req, res) => {
+  const out = {};
+  try {
+    q.unreadDm.all(req.user.id).forEach(function (r) { out['dm:' + r.peer] = r.n; });
+    q.unreadConv.all(req.user.id).forEach(function (r) { out['conv:' + r.peer] = r.n; });
+  } catch (e) {}
+  res.json({ unread: out });
 });
 
 /* ---------------- الملف الشخصي ---------------- */
