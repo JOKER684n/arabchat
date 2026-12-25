@@ -288,18 +288,14 @@ app.use(express.json({ limit: '6mb' }));
 app.use(express.urlencoded({ extended: false, limit: '64kb' }));
 // publishedApkRoute: a published APK (posted to /api/app-apk) must win over the
 // copy committed in public/, or an upload would silently change nothing.
-// The published file only wins when it is newer than the one in public/, so a
-// stale upload sitting on the volume can never shadow a fresh repo build.
+// An APK uploaded through /api/app-apk lives on the data volume and always wins
+// over the copy committed in public/. Deploys must never overwrite a publish.
 function publishedApk(name) {
   const onVolume = path.join(DATA_DIR, name);
-  const inRepo = path.join(__dirname, 'public', name);
   try {
-    if (!fs.existsSync(onVolume)) return null;
-    if (!fs.existsSync(inRepo)) return onVolume;
-    return fs.statSync(onVolume).mtimeMs >= fs.statSync(inRepo).mtimeMs ? onVolume : null;
-  } catch (e) {
-    return null;
-  }
+    if (fs.existsSync(onVolume) && fs.statSync(onVolume).size > 1024 * 1024) return onVolume;
+  } catch (e) {}
+  return null;
 }
 app.get('/app.apk', function (req, res, next) {
   const f = publishedApk('app.apk');
