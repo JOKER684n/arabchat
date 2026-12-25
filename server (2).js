@@ -94,7 +94,19 @@ if (userColumns.indexOf('avatar') === -1) db.exec('ALTER TABLE users ADD COLUMN 
 const conversationColumns = db.prepare('PRAGMA table_info(conversations)').all().map(function (c) { return c.name; });
 if (conversationColumns.indexOf('avatar') === -1) db.exec('ALTER TABLE conversations ADD COLUMN avatar TEXT');
 if (userColumns.indexOf('last_seen') === -1) db.exec('ALTER TABLE users ADD COLUMN last_seen TEXT');
+// A real, server-side verified flag: any account can be marked, the client only renders it.
+if (userColumns.indexOf('verified') === -1) db.exec('ALTER TABLE users ADD COLUMN verified INTEGER NOT NULL DEFAULT 0');
+if (userColumns.indexOf('email') === -1) db.exec('ALTER TABLE users ADD COLUMN email TEXT');
+try { db.exec('CREATE UNIQUE INDEX IF NOT EXISTS users_email_unique ON users(email) WHERE email IS NOT NULL'); } catch (e) {}
+// Seeded verified accounts: a real column, so anyone can be marked later.
+try {
+  db.prepare("UPDATE users SET verified = 1 WHERE username_lower IN ('arab.chat','m.song')").run();
+} catch (e) { /* table not ready yet on a brand new database */ }
 if (messageColumns.indexOf('audio') === -1) db.exec('ALTER TABLE messages ADD COLUMN audio TEXT');
+// Real delivery and read state, per message: the sender's ticks read from these.
+if (messageColumns.indexOf('delivered_at') === -1) db.exec('ALTER TABLE messages ADD COLUMN delivered_at TEXT');
+if (messageColumns.indexOf('read_at') === -1) db.exec('ALTER TABLE messages ADD COLUMN read_at TEXT');
+db.exec('CREATE INDEX IF NOT EXISTS idx_messages_unread ON messages (dm_user_id, sender_id, read_at)');
 if (conversationColumns.indexOf('username') === -1) db.exec('ALTER TABLE conversations ADD COLUMN username TEXT');
 if (conversationColumns.indexOf('invite_token') === -1) db.exec('ALTER TABLE conversations ADD COLUMN invite_token TEXT');
 if (conversationColumns.indexOf('locked') === -1) db.exec('ALTER TABLE conversations ADD COLUMN locked INTEGER NOT NULL DEFAULT 0');
@@ -123,13 +135,28 @@ db.exec(`
 const q = {
   insertUser: db.prepare('INSERT INTO users (username, username_lower, password_hash, created_at) VALUES (?, ?, ?, ?)'),
   userByName: db.prepare('SELECT * FROM users WHERE username_lower = ?'),
-  userById: db.prepare('SELECT id, username, avatar FROM users WHERE id = ?'),
-  listUsers: db.prepare('SELECT id, username, avatar FROM users WHERE id != ? ORDER BY username_lower'),
+  userById: db.prepare('SELECT id, username, avatar, verified, last_seen FROM users WHERE id = ?'),
+  userByEmail: db.prepare('SELECT id, username, avatar, verified, last_seen FROM users WHERE email = ?'),
+  setUserEmail: db.prepare('UPDATE users SET email = ? WHERE id = ?'),
+  listUsers: db.prepare('SELECT id, username, avatar, verified, last_seen FROM users WHERE id != ? ORDER BY username_lower'),
+  // Privacy: no directory. Only people the caller already shares a DM or a group with.
+  listKnownUsers: db.prepare(`SELECT DISTINCT u.id, u.username, u.avatar, u.verified, u.last_seen FROM users u
+      WHERE u.id != ?
+        AND (
+          u.id IN (SELECT dm_user_id FROM messages WHERE scope = 'dm' AND sender_id = ?)
+          OR u.id IN (SELECT sender_id FROM messages WHERE scope = 'dm' AND dm_user_id = ?)
+          OR u.id IN (SELECT m2.user_id FROM members m2
+                      WHERE m2.conversation_id IN (SELECT conversation_id FROM members WHERE user_id = ?))
+        )
+      ORDER BY u.username_lower`),
+  searchUsers: db.prepare(`SELECT id, username, avatar, verified, last_seen FROM users
+      WHERE id != ? AND username_lower LIKE ? ESCAPE '\\'
+      ORDER BY username_lower LIMIT 20`),
   insertConversation: db.prepare('INSERT INTO conversations (type, name, owner_id, created_at) VALUES (?, ?, ?, ?)'),
   conversationById: db.prepare('SELECT * FROM conversations WHERE id = ?'),
   addMember: db.prepare('INSERT OR IGNORE INTO members (conversation_id, user_id, role, created_at) VALUES (?, ?, ?, ?)'),
   memberRow: db.prepare('SELECT * FROM members WHERE conversation_id = ? AND user_id = ?'),
-  conversationMembers: db.prepare(`SELECT u.id, u.username, u.avatar, m.role FROM members m JOIN users u ON u.id = m.user_id
+  conversationMembers: db.prepare(`SELECT u.id, u.username, u.avatar, u.verified, u.last_seen, m.role FROM members m JOIN users u ON u.id = m.user_id
       WHERE m.conversation_id = ? ORDER BY m.role = 'owner' DESC, u.username_lower`),
   myConversations: db.prepare(`SELECT c.*, m.role FROM members m JOIN conversations c ON c.id = m.conversation_id
       WHERE m.user_id = ? ORDER BY c.id DESC`),
@@ -156,6 +183,12 @@ const q = {
   memberCount: db.prepare('SELECT COUNT(*) AS n FROM members WHERE conversation_id = ?'),
   softDeleteMessage: db.prepare("UPDATE messages SET deleted = 1, body = '', image = NULL WHERE id = ?"),
   setUserSeen: db.prepare('UPDATE users SET last_seen = ? WHERE id = ?'),
+  markDeliveredDm: db.prepare("UPDATE messages SET delivered_at = ? WHERE scope = 'dm' AND dm_user_id = ? AND sender_id = ? AND delivered_at IS NULL"),
+  markReadDm: db.prepare("UPDATE messages SET read_at = ?, delivered_at = COALESCE(delivered_at, ?) WHERE scope = 'dm' AND dm_user_id = ? AND sender_id = ? AND read_at IS NULL"),
+  markDeliveredConv: db.prepare("UPDATE messages SET delivered_at = ? WHERE scope = ? AND conversation_id = ? AND sender_id != ? AND delivered_at IS NULL"),
+  markReadConv: db.prepare("UPDATE messages SET read_at = ?, delivered_at = COALESCE(delivered_at, ?) WHERE scope = ? AND conversation_id = ? AND sender_id != ? AND read_at IS NULL"),
+  unreadDm: db.prepare("SELECT sender_id AS peer, COUNT(*) AS n FROM messages WHERE scope = 'dm' AND dm_user_id = ? AND read_at IS NULL AND deleted = 0 GROUP BY sender_id"),
+  unreadConv: db.prepare("SELECT conversation_id AS peer, COUNT(*) AS n FROM messages WHERE scope IN ('group','channel') AND conversation_id IS NOT NULL AND sender_id != ? AND read_at IS NULL AND deleted = 0 GROUP BY conversation_id"),
   insertMessageAudio: db.prepare('INSERT INTO messages (scope, conversation_id, dm_user_id, sender_id, body, image, audio, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'),
   insertMessageAudioReply: db.prepare('INSERT INTO messages (scope, conversation_id, dm_user_id, sender_id, body, image, audio, created_at, reply_to) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'),
   setReaction: db.prepare('INSERT INTO reactions (message_id, user_id, emoji, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(message_id, user_id) DO UPDATE SET emoji = excluded.emoji'),
@@ -253,6 +286,31 @@ const app = express();
 app.set('trust proxy', 1);
 app.use(express.json({ limit: '6mb' }));
 app.use(express.urlencoded({ extended: false, limit: '64kb' }));
+// publishedApkRoute: a published APK (posted to /api/app-apk) must win over the
+// copy committed in public/, or an upload would silently change nothing.
+// The published file only wins when it is newer than the one in public/, so a
+// stale upload sitting on the volume can never shadow a fresh repo build.
+function publishedApk(name) {
+  const onVolume = path.join(DATA_DIR, name);
+  const inRepo = path.join(__dirname, 'public', name);
+  try {
+    if (!fs.existsSync(onVolume)) return null;
+    if (!fs.existsSync(inRepo)) return onVolume;
+    return fs.statSync(onVolume).mtimeMs >= fs.statSync(inRepo).mtimeMs ? onVolume : null;
+  } catch (e) {
+    return null;
+  }
+}
+app.get('/app.apk', function (req, res, next) {
+  const f = publishedApk('app.apk');
+  if (f) return res.sendFile(f);
+  next();
+});
+app.get('/arabchat-test.apk', function (req, res, next) {
+  const f = publishedApk('arabchat-test.apk');
+  if (f) return res.sendFile(f);
+  next();
+});
 app.use('/uploads', express.static(UPLOAD_DIR, { maxAge: '7d', immutable: true }));
 app.use(express.static(path.join(__dirname, 'public'), { maxAge: 0, etag: true }));
 
@@ -322,8 +380,10 @@ function serializeMessage(row) {
     body: row.body,
     image: row.image || null,
     created_at: row.created_at,
-    from: sender ? { id: sender.id, username: sender.username, avatar: sender.avatar || null } : { id: row.sender_id, username: '؟' },
+    from: sender ? { id: sender.id, username: sender.username, avatar: sender.avatar || null, verified: !!sender.verified, last_seen: sender.last_seen || null } : { id: row.sender_id, username: '؟' },
     audio: row.audio || null,
+    deliveredAt: row.delivered_at || null,
+    readAt: row.read_at || null,
     deleted: !!row.deleted,
     replyTo: row.reply_to ? replyView(row.reply_to) : null,
     reactions: q.messageReactions.all(row.id).map(function (r) {
@@ -358,7 +418,7 @@ app.post('/api/login', (req, res) => {
   const user = q.userByName.get(username.toLowerCase());
   if (!user || !verifyPassword(password, user.password_hash)) return res.status(401).json({ error: 'اسم المستخدم أو كلمة السر غلط' });
   res.setHeader('Set-Cookie', cookieForSession(makeSession(user.id), isSecure(req)));
-  res.json({ user: { id: user.id, username: user.username } });
+  res.json({ user: { id: user.id, username: user.username, avatar: user.avatar || null, verified: !!user.verified } });
 });
 
 app.post('/api/logout', (req, res) => {
@@ -368,7 +428,32 @@ app.post('/api/logout', (req, res) => {
 
 app.get('/api/me', requireUser, (req, res) => res.json({ user: req.user }));
 
-app.get('/api/users', requireUser, (req, res) => res.json({ users: q.listUsers.all(req.user.id) }));
+// Explains "the call never rang": my own socket count, live sockets per user,
+// and the last call attempts with how many sockets the callee had.
+app.get('/api/call-diag', requireUser, (req, res) => {
+  const rooms = {};
+  for (const [name, set] of io.sockets.adapter.rooms.entries()) {
+    if (name.indexOf('u:') === 0) rooms[name.slice(2)] = set.size;
+  }
+  res.json({
+    user: req.user.id,
+    mySockets: rooms[String(req.user.id)] || 0,
+    usersOnline: Object.keys(rooms).length,
+    rooms: rooms,
+    calls: callLog.slice(-25)
+  });
+});
+
+app.get('/api/users', requireUser, (req, res) => {
+  // No query: only people this account already talks to. Two or more characters
+  // search a username; shorter input returns nothing, so the user base cannot be
+  // walked one letter at a time.
+  const raw = String((req.query && req.query.q) || '').trim().toLowerCase();
+  if (!raw) return res.json({ users: q.listKnownUsers.all(req.user.id, req.user.id, req.user.id, req.user.id) });
+  if (raw.length < 2) return res.json({ users: [] });
+  const like = '%' + raw.replace(/[\\%_]/g, '') + '%';
+  return res.json({ users: q.searchUsers.all(req.user.id, like) });
+});
 
 /* ---------------- المحادثات ---------------- */
 function conversationView(row) {
@@ -392,8 +477,14 @@ app.get('/api/conversations', requireUser, (req, res) => {
   const discover = q.discoverConversations.all(req.user.id).map(function (row) {
     return { id: row.id, type: row.type, name: row.name, ownerId: row.owner_id, members: q.conversationMembers.all(row.id) };
   });
+  const onlineIds = new Set(Object.keys(io.sockets.adapter.rooms)
+    .filter(function (name) { return name.indexOf('u:') === 0; })
+    .map(function (name) { return Number(name.slice(2)); }));
+  const withPresence = function (rows) {
+    return rows.map(function (u) { return Object.assign({}, u, { online: onlineIds.has(u.id) }); });
+  };
   res.json({
-    users: q.listUsers.all(req.user.id),
+    users: withPresence(q.listUsers.all(req.user.id)),
     groups: mine.filter(function (c) { return c.type === 'group'; }),
     channels: mine.filter(function (c) { return c.type === 'channel'; }),
     discover: discover
@@ -502,6 +593,48 @@ function saveAudioDataUrl(dataUrl) {
   return '/uploads/' + name;
 }
 
+/* ---------------- رفع مستند ---------------- */
+// A document is uploaded first, then the message carries its public link as
+// plain text ("📎 name (size) — url") so every client shows something readable.
+const FILE_TYPES = {
+  'application/pdf': 'pdf',
+  'application/msword': 'doc',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'docx',
+  'application/vnd.ms-excel': 'xls',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'xlsx',
+  'application/vnd.ms-powerpoint': 'ppt',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation': 'pptx',
+  'text/plain': 'txt',
+  'text/csv': 'csv',
+  'application/zip': 'zip',
+  'application/rtf': 'rtf',
+  'audio/mpeg': 'mp3',
+  'audio/mp4': 'm4a',
+  'audio/ogg': 'ogg',
+  'audio/wav': 'wav',
+  'video/mp4': 'mp4',
+  'image/jpeg': 'jpg',
+  'image/png': 'png',
+  'image/webp': 'webp',
+  'image/gif': 'gif'
+};
+
+app.post('/api/upload', requireUser, (req, res) => {
+  const body = req.body || {};
+  const mime = String(body.mime || '').toLowerCase().split(';')[0].trim();
+  const ext = FILE_TYPES[mime];
+  if (!ext) return res.status(400).json({ error: 'نوع الملف ده مش مدعوم' });
+  const match = /^data:[^,]*;base64,([A-Za-z0-9+/=]+)$/.exec(String(body.data || ''));
+  if (!match) return res.status(400).json({ error: 'الملف مش مقروء' });
+  const buffer = Buffer.from(match[1], 'base64');
+  if (!buffer.length) return res.status(400).json({ error: 'الملف فاضي' });
+  if (buffer.length > 4 * 1024 * 1024) return res.status(413).json({ error: 'الملف كبير — الحد 4 ميجا' });
+  const stored = crypto.randomBytes(16).toString('hex') + '.' + ext;
+  fs.writeFileSync(path.join(UPLOAD_DIR, stored), buffer);
+  const original = cleanText(body.name, 120) || ('file.' + ext);
+  res.json({ url: '/uploads/' + stored, name: original, size: buffer.length, mime: mime });
+});
+
 function roomsFor(message) {
   if (message.scope === 'public') return ['public'];
   if (message.scope === 'dm') return ['u:' + message.from.id, 'u:' + message.dmUserId];
@@ -532,6 +665,14 @@ app.get('/api/messages', requireUser, (req, res) => {
     const other = q.userById.get(Number(req.query.id));
     if (!other) return res.status(404).json({ error: 'المستخدم مش موجود' });
     const rows = q.dmMessages.all(after, req.user.id, other.id, other.id, req.user.id, limit);
+    // Reaching the device is delivery, even if the chat is never opened.
+    try {
+      const now = new Date().toISOString();
+      const changed = q.markDeliveredDm.run(now, req.user.id, other.id);
+      if (changed && changed.changes > 0) {
+        io.to('u:' + other.id).emit('message:delivered', { key: 'dm:' + req.user.id, scope: 'dm', id: req.user.id, by: req.user.id, at: now });
+      }
+    } catch (e) {}
     return res.json({ messages: rows.map(serializeMessage) });
   }
   if (scope === 'group' || scope === 'channel') {
@@ -573,6 +714,16 @@ app.post('/api/messages', requireUser, (req, res) => {
   const message = saveMessage(req.user.id, scope, check, String((req.body && req.body.body) || '').trim(), image, replyTo, audio);
   roomsFor(message).forEach(function (room) { io.to(room).emit('message:new', message); });
   res.json({ message });
+});
+
+// One number per chat, so a badge is the real unread count and not a guess.
+app.get('/api/unread', requireUser, (req, res) => {
+  const out = {};
+  try {
+    q.unreadDm.all(req.user.id).forEach(function (r) { out['dm:' + r.peer] = r.n; });
+    q.unreadConv.all(req.user.id).forEach(function (r) { out['conv:' + r.peer] = r.n; });
+  } catch (e) {}
+  res.json({ unread: out });
 });
 
 /* ---------------- الملف الشخصي ---------------- */
@@ -813,7 +964,31 @@ app.post('/api/read', requireUser, (req, res) => {
   const key = String((req.body || {}).key || '').slice(0, 64);
   const lastId = Number((req.body || {}).lastId || 0) || 0;
   if (!key) return res.status(400).json({ error: 'مفتاح المحادثة مطلوب' });
-  q.upsertRead.run(key, req.user.id, lastId, new Date().toISOString());
+  const nowIso = new Date().toISOString();
+  q.upsertRead.run(key, req.user.id, lastId, nowIso);
+  // The per-message marks the sender's ticks are drawn from.
+  try {
+    if (key.indexOf('dm:') === 0) {
+      const peer = Number(key.slice(3)) || 0;
+      if (peer) q.markReadDm.run(nowIso, nowIso, req.user.id, peer);
+    } else if (key.indexOf('group:') === 0 || key.indexOf('channel:') === 0) {
+      const convId = Number(key.split(':')[1]) || 0;
+      const scope = key.split(':')[0];
+      if (convId) q.markReadConv.run(nowIso, nowIso, scope, convId, req.user.id);
+    }
+  } catch (e) {}
+  // Tell the other side of this chat that it has been read, so the sender's
+  // ticks turn without waiting for a refresh.
+  const payload = { key: key, by: req.user.id, lastId: lastId, at: nowIso };
+  try {
+    if (key === 'public') {
+      io.to('public').emit('message:read', payload);
+    } else if (key.indexOf('dm:') === 0) {
+      io.to('u:' + key.slice(3)).emit('message:read', payload);
+    } else if (key.indexOf('group:') === 0 || key.indexOf('channel:') === 0) {
+      io.to('c:' + key.split(':')[1]).emit('message:read', payload);
+    }
+  } catch (e) {}
   res.json({ ok: true });
 });
 
@@ -849,6 +1024,8 @@ app.post('/api/messages/:id/react', requireUser, (req, res) => {
 /* ---------------- تحديث ملف التطبيق ---------------- */
 app.post('/api/app-apk', (req, res) => {
   const token = process.env.APK_TOKEN;
+  const variant = String((req.query && req.query.variant) || '') === 'test' ? 'test' : 'main';
+  const targetName = variant === 'test' ? 'arabchat-test.apk' : 'app.apk';
   if (!token) return res.status(404).json({ error: 'not found' });
   if (String(req.headers['x-apk-token'] || '') !== token) return res.status(403).json({ error: 'forbidden' });
   const chunks = [];
@@ -863,9 +1040,9 @@ app.post('/api/app-apk', (req, res) => {
     if (aborted) return;
     const buf = Buffer.concat(chunks);
     if (buf.length < 1024) return res.status(400).json({ error: 'empty' });
-    const tmp = path.join(DATA_DIR, 'app.apk.tmp');
+    const tmp = path.join(DATA_DIR, targetName + '.tmp');
     fs.writeFileSync(tmp, buf);
-    fs.renameSync(tmp, path.join(DATA_DIR, 'app.apk'));
+    fs.renameSync(tmp, path.join(DATA_DIR, targetName));
     const sha = crypto.createHash('sha256').update(buf).digest('hex');
     res.json({ ok: true, bytes: buf.length, sha256: sha });
   });
@@ -936,6 +1113,44 @@ app.post('/api/statuses/:id/view', requireUser, (req, res) => {
 const server = http.createServer(app);
 const io = new Server(server);
 
+/* ---------------- المكالمات الصوتية ---------------- */
+// Ring state lives in memory. A ringing call that nobody answers, rejects or
+// hangs up must not block the caller forever, so it expires.
+const calls = new Map();
+const callLog = [];
+const CALL_RING_MS = 45000;
+const CALL_MAX_MS = 4 * 60 * 60 * 1000;
+
+function rememberCall(entry) {
+  callLog.push(entry);
+  if (callLog.length > 60) callLog.shift();
+}
+
+function otherSide(call, uid) {
+  return call.from === uid ? call.to : call.from;
+}
+
+function sweepCalls() {
+  const now = Date.now();
+  for (const c of Array.from(calls.values())) {
+    if (c.state === 'ended') { calls.delete(c.id); continue; }
+    const age = now - c.startedAt;
+    if (c.state === 'ringing' && age > CALL_RING_MS) {
+      calls.delete(c.id);
+      c.state = 'ended';
+      io.to('u:' + c.from).emit('call:ended', { callId: c.id, reason: 'no-answer' });
+      io.to('u:' + c.to).emit('call:ended', { callId: c.id, reason: 'missed' });
+      rememberCall({ at: new Date().toISOString(), from: c.from, to: c.to, callId: c.id, result: 'no-answer' });
+    } else if (c.state === 'active' && age > CALL_MAX_MS) {
+      calls.delete(c.id);
+      c.state = 'ended';
+      io.to('u:' + c.from).emit('call:ended', { callId: c.id, reason: 'timeout' });
+      io.to('u:' + c.to).emit('call:ended', { callId: c.id, reason: 'timeout' });
+    }
+  }
+}
+setInterval(sweepCalls, 15000);
+
 io.use(function (socket, next) {
   const session = readSession(parseCookies(socket.handshake.headers.cookie)[SESSION_COOKIE]);
   if (!session) return next(new Error('unauthorized'));
@@ -948,6 +1163,17 @@ io.use(function (socket, next) {
 io.on('connection', function (socket) {
   socket.join('u:' + socket.user.id);
   socket.join('public');
+  const presenceRoom = 'u:' + socket.user.id;
+  if (!io.sockets.adapter.rooms.get(presenceRoom) || io.sockets.adapter.rooms.get(presenceRoom).size <= 1) {
+    io.emit('presence:update', { userId: socket.user.id, online: true });
+  }
+  socket.on('disconnect', function () {
+    const room = io.sockets.adapter.rooms.get(presenceRoom);
+    if (!room || room.size === 0) {
+      try { q.setUserSeen.run(new Date().toISOString(), socket.user.id); } catch (e) {}
+      io.emit('presence:update', { userId: socket.user.id, online: false, last_seen: new Date().toISOString() });
+    }
+  });
   q.myConversations.all(socket.user.id).forEach(function (conv) { socket.join('c:' + conv.id); });
 
   socket.on('message:send', function (payload, ack) {
@@ -994,6 +1220,257 @@ io.on('connection', function (socket) {
     socket.join('c:' + conv.id);
     if (typeof ack === 'function') ack({ ok: true });
   });
+
+  socket.on('call:invite', function (payload, ack) {
+    if (typeof ack !== 'function') ack = function () {};
+    const to = Number(payload && payload.to) || 0;
+    const target = q.userById.get(to);
+    if (!target) {
+      rememberCall({ at: new Date().toISOString(), from: socket.user.id, to: to, result: 'unknown-user' });
+      return ack({ error: 'المستخدم مش موجود', code: 'unknown-user' });
+    }
+    if (to === socket.user.id) {
+      rememberCall({ at: new Date().toISOString(), from: socket.user.id, to: to, result: 'self' });
+      return ack({ error: 'مش ممكن تكلم نفسك', code: 'self' });
+    }
+    const now = Date.now();
+    for (const c of Array.from(calls.values())) {
+      if (c.state !== 'ended' && (c.from === socket.user.id || c.to === socket.user.id)) {
+        if (c.state === 'ringing' && now - c.startedAt > CALL_RING_MS) {
+          calls.delete(c.id);
+          c.state = 'ended';
+          continue;
+        }
+        rememberCall({ at: new Date().toISOString(), from: socket.user.id, to: to, result: 'busy' });
+        return ack({ error: 'فيه مكالمة شغالة بالفعل', code: 'busy' });
+      }
+    }
+    const callId = 'c-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7);
+    const call = {
+      id: callId,
+      from: socket.user.id,
+      fromName: socket.user.username,
+      to: to,
+      toName: target.username,
+      state: 'ringing',
+      startedAt: now,
+    };
+    calls.set(callId, call);
+    const room = io.sockets.adapter.rooms.get('u:' + to);
+    const targetSockets = room ? room.size : 0;
+    io.to('u:' + to).emit('call:incoming', { callId: callId, from: call.from, fromName: call.fromName });
+    rememberCall({ at: new Date().toISOString(), from: call.from, to: to, callId: callId, targetSockets: targetSockets, result: 'ringing' });
+    console.log('[call:invite] from=' + call.from + ' to=' + to + ' targetSockets=' + targetSockets + ' callId=' + callId);
+    ack({ callId: callId, targetSockets: targetSockets });
+  });
+
+  socket.on('call:accept', function (payload) {
+    const call = calls.get(String(payload && payload.callId));
+    if (!call || call.state === 'ended') return;
+    if (call.to !== socket.user.id) return;
+    call.state = 'active';
+    call.acceptedAt = Date.now();
+    io.to('u:' + call.from).emit('call:accepted', { callId: call.id });
+    rememberCall({ at: new Date().toISOString(), from: call.from, to: call.to, callId: call.id, result: 'accepted' });
+  });
+
+  socket.on('call:reject', function (payload) {
+    const call = calls.get(String(payload && payload.callId));
+    if (!call || call.state === 'ended') return;
+    if (call.to !== socket.user.id && call.from !== socket.user.id) return;
+    calls.delete(call.id);
+    call.state = 'ended';
+    io.to('u:' + otherSide(call, socket.user.id)).emit('call:rejected', { callId: call.id });
+  });
+
+  socket.on('call:hangup', function (payload) {
+    const call = calls.get(String(payload && payload.callId));
+    if (!call) return;
+    calls.delete(call.id);
+    call.state = 'ended';
+    io.to('u:' + otherSide(call, socket.user.id)).emit('call:ended', { callId: call.id });
+  });
+
+  socket.on('call:signal', function (payload) {
+    const call = calls.get(String(payload && payload.callId));
+    if (!call || call.state === 'ended') return;
+    if (call.from !== socket.user.id && call.to !== socket.user.id) return;
+    io.to('u:' + otherSide(call, socket.user.id)).emit('call:signal', {
+      callId: call.id,
+      data: payload && payload.data,
+    });
+  });
+
+  socket.on('disconnect', function () {
+    for (const call of Array.from(calls.values())) {
+      if (call.from !== socket.user.id && call.to !== socket.user.id) continue;
+      calls.delete(call.id);
+      call.state = 'ended';
+      io.to('u:' + otherSide(call, socket.user.id)).emit('call:ended', { callId: call.id });
+    }
+  });
+});
+
+/* ---------------- إشارات المكالمات عبر HTTP ---------------- */
+// The app's socket has never managed to connect on some networks, so the ring and
+// the WebRTC signalling also travel over plain HTTP: the caller posts an invite,
+// both sides poll for events, and the same call map is used underneath.
+const callEvents = new Map(); // userId -> [{n, event, data}]
+let callEventSeq = 0;
+
+function pushCallEvent(userId, event, data) {
+  const list = callEvents.get(userId) || [];
+  callEventSeq += 1;
+  list.push({ n: callEventSeq, event: event, data: data });
+  if (list.length > 40) list.shift();
+  callEvents.set(userId, list);
+  io.to('u:' + userId).emit(event, data);
+}
+
+app.post('/api/call/invite', requireUser, (req, res) => {
+  const to = Number(req.body && req.body.to) || 0;
+  const target = q.userById.get(to);
+  if (!target) return res.status(404).json({ error: 'المستخدم مش موجود', code: 'unknown-user' });
+  if (to === req.user.id) return res.status(400).json({ error: 'مش ممكن تكلم نفسك', code: 'self' });
+  const now = Date.now();
+  for (const c of Array.from(calls.values())) {
+    if (c.state !== 'ended' && (c.from === req.user.id || c.to === req.user.id)) {
+      if (c.state === 'ringing' && now - c.startedAt > CALL_RING_MS) {
+        calls.delete(c.id);
+        c.state = 'ended';
+        continue;
+      }
+      return res.status(409).json({ error: 'فيه مكالمة شغالة بالفعل', code: 'busy' });
+    }
+  }
+  const callId = 'c-' + now.toString(36) + '-' + Math.random().toString(36).slice(2, 7);
+  const call = { id: callId, from: req.user.id, fromName: req.user.username, to: to, toName: target.username, state: 'ringing', startedAt: now };
+  calls.set(callId, call);
+  const room = io.sockets.adapter.rooms.get('u:' + to);
+  const targetSockets = room ? room.size : 0;
+  pushCallEvent(to, 'call:incoming', { callId: callId, from: call.from, fromName: call.fromName });
+  rememberCall({ at: new Date().toISOString(), from: call.from, to: to, callId: callId, targetSockets: targetSockets, result: 'ringing-http' });
+  res.json({ callId: callId, targetSockets: targetSockets, toName: target.username });
+});
+
+app.get('/api/call/events', requireUser, (req, res) => {
+  const since = Number(req.query && req.query.since) || 0;
+  const list = (callEvents.get(req.user.id) || []).filter(function (e) { return e.n > since; });
+  res.json({ events: list, now: callEventSeq });
+});
+
+function callAction(kind, req, res) {
+  const call = calls.get(String(req.body && req.body.callId));
+  if (!call) return res.status(404).json({ error: 'المكالمة مش موجودة', code: 'gone' });
+  if (call.from !== req.user.id && call.to !== req.user.id) return res.status(403).json({ error: 'مش من حقك', code: 'forbidden' });
+  const other = call.from === req.user.id ? call.to : call.from;
+  if (kind === 'accept') {
+    if (call.to !== req.user.id) return res.status(403).json({ error: 'مش من حقك', code: 'forbidden' });
+    call.state = 'active';
+    call.acceptedAt = Date.now();
+    pushCallEvent(other, 'call:accepted', { callId: call.id });
+  } else if (kind === 'reject') {
+    calls.delete(call.id);
+    call.state = 'ended';
+    pushCallEvent(other, 'call:rejected', { callId: call.id });
+  } else if (kind === 'hangup') {
+    calls.delete(call.id);
+    call.state = 'ended';
+    pushCallEvent(other, 'call:ended', { callId: call.id, reason: 'hangup' });
+  } else if (kind === 'signal') {
+    if (call.state === 'ended') return res.status(409).json({ error: 'المكالمة خلصت', code: 'ended' });
+    pushCallEvent(other, 'call:signal', { callId: call.id, data: req.body && req.body.data });
+  }
+  res.json({ ok: true });
+}
+
+app.post('/api/call/accept', requireUser, function (req, res) { callAction('accept', req, res); });
+app.post('/api/call/reject', requireUser, function (req, res) { callAction('reject', req, res); });
+app.post('/api/call/hangup', requireUser, function (req, res) { callAction('hangup', req, res); });
+app.post('/api/call/signal', requireUser, function (req, res) { callAction('signal', req, res); });
+
+/* ---------------- تسجيل الدخول بجوجل ---------------- */
+// The client id is public; the secret stays in the service environment and never
+// ships with the app. Without both, the routes answer 503 instead of half-working.
+const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || '';
+const GOOGLE_CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET || '';
+const PUBLIC_BASE = (process.env.PUBLIC_BASE_URL || 'https://arab-chat.song-dev.my.id').replace(/\/$/, '');
+const GOOGLE_REDIRECT = process.env.GOOGLE_REDIRECT_URI || (PUBLIC_BASE + '/auth/google/callback');
+
+app.get('/auth/google', (req, res) => {
+  if (!GOOGLE_CLIENT_ID || !GOOGLE_CLIENT_SECRET) {
+    return res.status(503).type('text/plain; charset=utf-8').send('تسجيل الدخول بجوجل لسه مش متفعّل على السيرفر');
+  }
+  const params = new URLSearchParams({
+    client_id: GOOGLE_CLIENT_ID,
+    redirect_uri: GOOGLE_REDIRECT,
+    response_type: 'code',
+    scope: 'openid email profile',
+    prompt: 'select_account'
+  });
+  res.redirect('https://accounts.google.com/o/oauth2/v2/auth?' + params.toString());
+});
+
+app.get('/auth/google/callback', async (req, res) => {
+  const fail = (msg) => res.status(400).type('text/plain; charset=utf-8').send(msg);
+  try {
+    if (!GOOGLE_CLIENT_ID || !GOOGLE_CLIENT_SECRET) return res.status(503).type('text/plain; charset=utf-8').send('تسجيل الدخول بجوجل لسه مش متفعّل على السيرفر');
+    const code = String((req.query && req.query.code) || '');
+    if (!code) return fail('الكود مش موجود');
+    const body = new URLSearchParams({
+      code: code,
+      client_id: GOOGLE_CLIENT_ID,
+      client_secret: GOOGLE_CLIENT_SECRET,
+      redirect_uri: GOOGLE_REDIRECT,
+      grant_type: 'authorization_code'
+    });
+    const r = await fetch('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: body.toString()
+    });
+    const tok = await r.json().catch(function () { return {}; });
+    if (!r.ok || !tok.id_token) return fail('جوجل رفض التحقق');
+    const claims = JSON.parse(Buffer.from(String(tok.id_token).split('.')[1], 'base64').toString('utf8'));
+    const email = String(claims.email || '').toLowerCase();
+    if (!email) return fail('مفيش إيميل في حساب جوجل');
+    if (claims.email_verified === false) return fail('الإيميل مش متأكد عند جوجل');
+
+    let user = q.userByEmail.get(email);
+    if (!user) {
+      // A stable, readable username from the email local part, made unique.
+      const base = (email.split('@')[0] || 'user').replace(/[^\p{L}\p{N}_.-]/gu, '').slice(0, 20) || 'user';
+      let name = base;
+      let n = 1;
+      while (q.userByName.get(name.toLowerCase())) { n += 1; name = base + n; }
+      const info = q.insertUser.run(name, name.toLowerCase(), hashPassword(crypto.randomBytes(24).toString('hex')), new Date().toISOString());
+      const id = Number(info.lastInsertRowid);
+      q.setUserEmail.run(email, id);
+      user = q.userById.get(id);
+      if (claims.name) {
+        try { db.prepare('UPDATE users SET display_name = ? WHERE id = ?').run(String(claims.name).slice(0, 40), id); } catch (e) {}
+      }
+    } else if (!user) {
+      return fail('تعذر إنشاء الحساب');
+    }
+    const sid = makeSession(user.id);
+    res.setHeader('Set-Cookie', cookieForSession(sid, isSecure(req)));
+    // The app cannot read the browser's cookie, so the same session token also
+    // travels back on the app's own link: the phone catches it and signs in.
+    res.redirect(PUBLIC_BASE + '/auth/done?sid=' + encodeURIComponent(sid));
+  } catch (e) {
+    return fail('حصلت مشكلة في تسجيل الدخول بجوجل');
+  }
+});
+
+app.get('/auth/done', (req, res) => {
+  res.type('text/html; charset=utf-8').send(
+    '<!doctype html><html dir="rtl" lang="ar"><meta charset="utf-8">' +
+    '<meta name="viewport" content="width=device-width,initial-scale=1">' +
+    '<body style="margin:0;background:#08070B;color:#F5F2F8;font-family:system-ui,sans-serif;display:flex;' +
+    'align-items:center;justify-content:center;height:100vh;text-align:center">' +
+    '<div><div style="font-size:20px;font-weight:700;margin-bottom:8px">تم تسجيل الدخول</div>' +
+    '<div style="color:#96909F;font-size:14px">ارجع لتطبيق عرب شات، هيقولك تمام.</div></div></body></html>');
 });
 
 /* ---------------- تحميل تطبيق الأندرويد ---------------- */
@@ -1006,15 +1483,6 @@ app.get('/app.apk', function (req, res) {
   res.setHeader('Content-Length', String(size));
   res.setHeader('Cache-Control', 'no-store');
   fs.createReadStream(APP_APK).pipe(res);
-});
-
-/* ---------------- Android app links ---------------- */
-const ASSET_LINKS = '[{"relation":["delegate_permission/common.handle_all_urls"],"target":{"namespace":"android_app","package_name":"com.joker684n.arabchat_native","sha256_cert_fingerprints":["48:20:3F:6E:24:DC:67:BB:5C:6D:0F:91:12:9C:DE:77:F8:D7:BE:AB:71:C6:56:B2:0E:40:D7:71:14:25:7D:2B"]}}]';
-
-app.get('/.well-known/assetlinks.json', function (req, res) {
-  res.setHeader('Content-Type', 'application/json; charset=utf-8');
-  res.setHeader('Cache-Control', 'public, max-age=300');
-  res.send(ASSET_LINKS);
 });
 
 app.get('/healthz', function (req, res) { res.json({ ok: true }); });
@@ -1161,3 +1629,5 @@ app.use(function (req, res) {
 server.listen(PORT, '0.0.0.0', function () {
   console.log('arabchat شغال على المنفذ ' + PORT);
 });
+
+// deploy trigger
