@@ -465,7 +465,11 @@ function conversationView(row) {
     avatar: row.avatar || null,
     username: row.username || null,
     inviteToken: row.invite_token || null,
-    inviteUrl: row.invite_token ? (PUBLIC_BASE + '/g/' + row.invite_token) : null,
+    // Resolved here, not from the PUBLIC_BASE const: that one is declared further
+    // down the file, and a startup call would hit it before it exists.
+    inviteUrl: row.invite_token
+      ? ((process.env.PUBLIC_BASE_URL || 'https://arab-chat.song.dev.my.id').replace(/\/$/, '') + '/g/' + row.invite_token)
+      : null,
     description: row.description || null,
     createdAt: row.created_at || null,
     postCount: q.conversationPostCount.get(row.id).n,
@@ -1477,7 +1481,8 @@ app.get('/auth/google/callback', async (req, res) => {
 const GOOGLE_ANDROID_CLIENT_IDS = String(
   process.env.GOOGLE_ANDROID_CLIENT_IDS ||
   '96187038474-1v5tg2kbraqoi7ntarhr0srev4n5gkee.apps.googleusercontent.com,' +
-  '96187038474-vb36nm0e7iup54o2tq0dalm0tseona33.apps.googleusercontent.com'
+  '96187038474-vb36nm0e7iup54o2tq0dalm0tseona33.apps.googleusercontent.com,' +
+  '96187038474-sctqpu7d4mmchqhu888gpagvmrtafpqe.apps.googleusercontent.com'
 ).split(',').map(function (v) { return v.trim(); }).filter(Boolean);
 
 let googleKeysCache = { at: 0, keys: [] };
