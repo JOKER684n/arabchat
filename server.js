@@ -604,6 +604,15 @@ function eitherBlocked(a, b) {
   return blockedPair(a, b) || blockedPair(b, a);
 }
 
+// userId -> { state, until }. until = 0 means it lasts until cleared.
+const presence = new Map();
+setInterval(function () {
+  const now = Date.now();
+  for (const [userId, p] of presence.entries()) {
+    if (p.until && p.until < now) presence.delete(userId);
+  }
+}, 5000).unref();
+
 function canPost(userId, scope, id) {
   if (scope === 'public') return { ok: true };
   if (scope === 'dm') {
@@ -1263,6 +1272,8 @@ io.on('connection', function (socket) {
     io.emit('presence:update', { userId: socket.user.id, online: true });
   }
   socket.on('disconnect', function () {
+    // A closed socket is not typing, recording, or in a call any more.
+    presence.delete(socket.user.id);
     const room = io.sockets.adapter.rooms.get(presenceRoom);
     if (!room || room.size === 0) {
       try { q.setUserSeen.run(new Date().toISOString(), socket.user.id); } catch (e) {}
@@ -1288,24 +1299,53 @@ io.on('connection', function (socket) {
     ack({ message });
   });
 
-  socket.on('typing', function (payload) {
-    const scope = String((payload && payload.scope) || 'public');
-    const id = Number(payload && payload.id) || 0;
-    const from = { id: socket.user.id, username: socket.user.username };
+  // One presence field instead of four ad-hoc features. A client sets a state
+  // with an expiry; the server keeps it, forwards it only to people who have a
+  // chat with this user, and drops it by itself so a killed app cannot leave
+  // someone "typing" forever.
+  const PRESENCE_TTL = { typing: 6000, recording: 45000, in_call: 0, idle: 0 };
+
+  function setPresence(userId, scope, id, state) {
+    const ttl = PRESENCE_TTL[state] == null ? 6000 : PRESENCE_TTL[state];
+    if (state === 'idle') {
+      presence.delete(userId);
+    } else {
+      presence.set(userId, { state: state, until: ttl ? Date.now() + ttl : 0 });
+    }
+    const from = { id: userId };
+    const payload = { scope: scope, state: state, from: from };
     if (scope === 'public') {
-      socket.to('public').emit('typing', { scope: 'public', from });
+      io.to('public').emit('presence', payload);
       return;
     }
     if (scope === 'dm') {
       const other = q.userById.get(id);
-      if (!other || other.id === socket.user.id) return;
-      io.to('u:' + other.id).emit('typing', { scope: 'dm', dmUserId: other.id, from });
+      if (!other || other.id === userId) return;
+      payload.dmUserId = other.id;
+      io.to('u:' + other.id).emit('presence', payload);
+      io.to('u:' + userId).emit('presence', payload);
       return;
     }
     if (scope === 'group' || scope === 'channel') {
-      if (!q.memberRow.get(id, socket.user.id)) return;
-      socket.to('c:' + id).emit('typing', { scope: scope, conversationId: id, from: from });
+      if (!q.memberRow.get(id, userId)) return;
+      payload.conversationId = id;
+      io.to('c:' + id).emit('presence', payload);
     }
+  }
+
+  socket.on('presence', function (payload) {
+    const scope = String((payload && payload.scope) || 'public');
+    const id = Number(payload && payload.id) || 0;
+    const state = String((payload && payload.state) || 'idle');
+    if (['typing', 'recording', 'in_call', 'idle'].indexOf(state) === -1) return;
+    setPresence(socket.user.id, scope, id, state);
+  });
+
+  // kept for older clients: a bare typing ping is just the typing state
+  socket.on('typing', function (payload) {
+    const scope = String((payload && payload.scope) || 'public');
+    const id = Number(payload && payload.id) || 0;
+    setPresence(socket.user.id, scope, id, 'typing');
   });
 
   socket.on('conversation:join', function (payload, ack) {
