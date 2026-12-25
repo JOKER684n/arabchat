@@ -276,6 +276,18 @@ const app = express();
 app.set('trust proxy', 1);
 app.use(express.json({ limit: '6mb' }));
 app.use(express.urlencoded({ extended: false, limit: '64kb' }));
+// publishedApkRoute: a published APK (posted to /api/app-apk) must win over the
+// copy committed in public/, or an upload would silently change nothing.
+const APP_APK_EARLY = path.join(DATA_DIR, 'app.apk');
+const TEST_APK_EARLY = path.join(DATA_DIR, 'arabchat-test.apk');
+app.get('/app.apk', function (req, res, next) {
+  if (fs.existsSync(APP_APK_EARLY)) return res.sendFile(APP_APK_EARLY);
+  next();
+});
+app.get('/arabchat-test.apk', function (req, res, next) {
+  if (fs.existsSync(TEST_APK_EARLY)) return res.sendFile(TEST_APK_EARLY);
+  next();
+});
 app.use('/uploads', express.static(UPLOAD_DIR, { maxAge: '7d', immutable: true }));
 app.use(express.static(path.join(__dirname, 'public'), { maxAge: 0, etag: true }));
 
@@ -945,6 +957,8 @@ app.post('/api/messages/:id/react', requireUser, (req, res) => {
 /* ---------------- تحديث ملف التطبيق ---------------- */
 app.post('/api/app-apk', (req, res) => {
   const token = process.env.APK_TOKEN;
+  const variant = String((req.query && req.query.variant) || '') === 'test' ? 'test' : 'main';
+  const targetName = variant === 'test' ? 'arabchat-test.apk' : 'app.apk';
   if (!token) return res.status(404).json({ error: 'not found' });
   if (String(req.headers['x-apk-token'] || '') !== token) return res.status(403).json({ error: 'forbidden' });
   const chunks = [];
@@ -959,9 +973,9 @@ app.post('/api/app-apk', (req, res) => {
     if (aborted) return;
     const buf = Buffer.concat(chunks);
     if (buf.length < 1024) return res.status(400).json({ error: 'empty' });
-    const tmp = path.join(DATA_DIR, 'app.apk.tmp');
+    const tmp = path.join(DATA_DIR, targetName + '.tmp');
     fs.writeFileSync(tmp, buf);
-    fs.renameSync(tmp, path.join(DATA_DIR, 'app.apk'));
+    fs.renameSync(tmp, path.join(DATA_DIR, targetName));
     const sha = crypto.createHash('sha256').update(buf).digest('hex');
     res.json({ ok: true, bytes: buf.length, sha256: sha });
   });
