@@ -533,6 +533,64 @@ app.get('/api/me', requireUser, (req, res) => res.json({ user: withDecor(req.use
 // and the last call attempts with how many sockets the callee had.
 // Owner-only diagnostic: it names other accounts' live sockets and recent calls,
 // which is nobody else's business.
+// Owner-only housekeeping: what accounts exist, and the ability to remove a
+// test or junk account completely. Nothing here is reachable by a normal user.
+function isOwnerAccount(user) {
+  const name = String((user && (user.username_lower || user.username)) || '').toLowerCase();
+  return name === 'm.song' || name === 'arab.chat' || !!(user && user.verified);
+}
+
+// Housekeeping may also be done with the publishing token, so a test account can
+// be removed without anyone's password. The token can never touch a verified or
+// owner account, so it cannot lock the real owner out.
+function adminTokenOk(req) {
+  const token = process.env.APK_TOKEN;
+  if (!token) return false;
+  return String(req.headers['x-apk-token'] || '') === token;
+}
+
+// Resolves the session when there is one, without rejecting anyone: the admin
+// routes accept either a signed-in owner or the publishing token.
+function optionalUser(req, res, next) {
+  try { req.user = currentUser(req) || null; } catch (e) { req.user = null; }
+  next();
+}
+
+app.get('/api/admin/users', optionalUser, (req, res) => {
+  if (!adminTokenOk(req) && !(req.user && isOwnerAccount(req.user))) return res.status(403).json({ error: 'ده للأدمن بس' });
+  const rows = db.prepare('SELECT id, username, created_at, verified, last_seen FROM users ORDER BY id DESC LIMIT 200').all();
+  res.json({ users: rows, count: rows.length });
+});
+
+app.delete('/api/admin/users/:id', optionalUser, (req, res) => {
+  const byToken = adminTokenOk(req);
+  if (!byToken && !(req.user && isOwnerAccount(req.user))) return res.status(403).json({ error: 'ده للأدمن بس' });
+  const id = Number(req.params.id);
+  if (!id || (req.user && id === req.user.id)) return res.status(400).json({ error: 'مش ممكن تمسح حسابك' });
+  const target = q.userById.get(id);
+  if (!target) return res.status(404).json({ error: 'الحساب مش موجود' });
+  if (byToken && (target.verified || isOwnerAccount(target))) {
+    return res.status(403).json({ error: 'التوكن مش بيمسح حساب موثّق' });
+  }
+  try {
+    db.prepare('DELETE FROM messages WHERE sender_id = ?').run(id);
+    db.prepare('DELETE FROM messages WHERE scope = ? AND dm_user_id = ?').run('dm', id);
+    db.prepare('DELETE FROM reactions WHERE user_id = ?').run(id);
+    db.prepare('DELETE FROM members WHERE user_id = ?').run(id);
+    db.prepare('DELETE FROM blocks WHERE blocker_id = ? OR blocked_id = ?').run(id, id);
+    db.prepare('DELETE FROM decorations WHERE user_id = ?').run(id);
+    db.prepare('DELETE FROM id_holds WHERE user_id = ?').run(id);
+    db.prepare('DELETE FROM reads WHERE user_id = ?').run(id);
+    try { db.prepare('DELETE FROM statuses WHERE user_id = ?').run(id); } catch (e) {}
+    try { db.prepare('DELETE FROM status_views WHERE viewer_id = ?').run(id); } catch (e) {}
+    db.prepare('DELETE FROM users WHERE id = ?').run(id);
+  } catch (e) {
+    return res.status(500).json({ error: 'مش عارف أمسح الحساب: ' + String(e.message || e) });
+  }
+  io.emit('presence:update', { userId: id, online: false, last_seen: new Date().toISOString() });
+  res.json({ ok: true, id: id, username: target.username });
+});
+
 app.get('/api/call-diag', requireUser, (req, res) => {
   const owner = String(req.user.username_lower || req.user.username || '').toLowerCase();
   if (owner !== 'm.song' && owner !== 'arab.chat' && !req.user.verified) {
