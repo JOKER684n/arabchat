@@ -96,6 +96,8 @@ if (conversationColumns.indexOf('avatar') === -1) db.exec('ALTER TABLE conversat
 if (userColumns.indexOf('last_seen') === -1) db.exec('ALTER TABLE users ADD COLUMN last_seen TEXT');
 // A real, server-side verified flag: any account can be marked, the client only renders it.
 if (userColumns.indexOf('verified') === -1) db.exec('ALTER TABLE users ADD COLUMN verified INTEGER NOT NULL DEFAULT 0');
+if (userColumns.indexOf('email') === -1) db.exec('ALTER TABLE users ADD COLUMN email TEXT');
+try { db.exec('CREATE UNIQUE INDEX IF NOT EXISTS users_email_unique ON users(email) WHERE email IS NOT NULL'); } catch (e) {}
 // Seeded verified accounts: a real column, so anyone can be marked later.
 try {
   db.prepare("UPDATE users SET verified = 1 WHERE username_lower IN ('arab.chat','m.song')").run();
@@ -130,6 +132,8 @@ const q = {
   insertUser: db.prepare('INSERT INTO users (username, username_lower, password_hash, created_at) VALUES (?, ?, ?, ?)'),
   userByName: db.prepare('SELECT * FROM users WHERE username_lower = ?'),
   userById: db.prepare('SELECT id, username, avatar, verified FROM users WHERE id = ?'),
+  userByEmail: db.prepare('SELECT id, username, avatar, verified FROM users WHERE email = ?'),
+  setUserEmail: db.prepare('UPDATE users SET email = ? WHERE id = ?'),
   listUsers: db.prepare('SELECT id, username, avatar, verified FROM users WHERE id != ? ORDER BY username_lower'),
   // Privacy: no directory. Only people the caller already shares a DM or a group with.
   listKnownUsers: db.prepare(`SELECT DISTINCT u.id, u.username, u.avatar, u.verified FROM users u
@@ -1244,6 +1248,77 @@ app.post('/api/call/accept', requireUser, function (req, res) { callAction('acce
 app.post('/api/call/reject', requireUser, function (req, res) { callAction('reject', req, res); });
 app.post('/api/call/hangup', requireUser, function (req, res) { callAction('hangup', req, res); });
 app.post('/api/call/signal', requireUser, function (req, res) { callAction('signal', req, res); });
+
+/* ---------------- تسجيل الدخول بجوجل ---------------- */
+// The client id is public; the secret stays in the service environment and never
+// ships with the app. Without both, the routes answer 503 instead of half-working.
+const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || '';
+const GOOGLE_CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET || '';
+const PUBLIC_BASE = (process.env.PUBLIC_BASE_URL || 'https://arab-chat.song-dev.my.id').replace(/\/$/, '');
+const GOOGLE_REDIRECT = process.env.GOOGLE_REDIRECT_URI || (PUBLIC_BASE + '/auth/google/callback');
+
+app.get('/auth/google', (req, res) => {
+  if (!GOOGLE_CLIENT_ID || !GOOGLE_CLIENT_SECRET) {
+    return res.status(503).type('text/plain; charset=utf-8').send('تسجيل الدخول بجوجل لسه مش متفعّل على السيرفر');
+  }
+  const params = new URLSearchParams({
+    client_id: GOOGLE_CLIENT_ID,
+    redirect_uri: GOOGLE_REDIRECT,
+    response_type: 'code',
+    scope: 'openid email profile',
+    prompt: 'select_account'
+  });
+  res.redirect('https://accounts.google.com/o/oauth2/v2/auth?' + params.toString());
+});
+
+app.get('/auth/google/callback', async (req, res) => {
+  const fail = (msg) => res.status(400).type('text/plain; charset=utf-8').send(msg);
+  try {
+    if (!GOOGLE_CLIENT_ID || !GOOGLE_CLIENT_SECRET) return res.status(503).type('text/plain; charset=utf-8').send('تسجيل الدخول بجوجل لسه مش متفعّل على السيرفر');
+    const code = String((req.query && req.query.code) || '');
+    if (!code) return fail('الكود مش موجود');
+    const body = new URLSearchParams({
+      code: code,
+      client_id: GOOGLE_CLIENT_ID,
+      client_secret: GOOGLE_CLIENT_SECRET,
+      redirect_uri: GOOGLE_REDIRECT,
+      grant_type: 'authorization_code'
+    });
+    const r = await fetch('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: body.toString()
+    });
+    const tok = await r.json().catch(function () { return {}; });
+    if (!r.ok || !tok.id_token) return fail('جوجل رفض التحقق');
+    const claims = JSON.parse(Buffer.from(String(tok.id_token).split('.')[1], 'base64').toString('utf8'));
+    const email = String(claims.email || '').toLowerCase();
+    if (!email) return fail('مفيش إيميل في حساب جوجل');
+    if (claims.email_verified === false) return fail('الإيميل مش متأكد عند جوجل');
+
+    let user = q.userByEmail.get(email);
+    if (!user) {
+      // A stable, readable username from the email local part, made unique.
+      const base = (email.split('@')[0] || 'user').replace(/[^\p{L}\p{N}_.-]/gu, '').slice(0, 20) || 'user';
+      let name = base;
+      let n = 1;
+      while (q.userByName.get(name.toLowerCase())) { n += 1; name = base + n; }
+      const info = q.insertUser.run(name, name.toLowerCase(), hashPassword(crypto.randomBytes(24).toString('hex')), new Date().toISOString());
+      const id = Number(info.lastInsertRowid);
+      q.setUserEmail.run(email, id);
+      user = q.userById.get(id);
+      if (claims.name) {
+        try { db.prepare('UPDATE users SET display_name = ? WHERE id = ?').run(String(claims.name).slice(0, 40), id); } catch (e) {}
+      }
+    } else if (!user) {
+      return fail('تعذر إنشاء الحساب');
+    }
+    res.setHeader('Set-Cookie', cookieForSession(makeSession(user.id), isSecure(req)));
+    res.redirect('/?login=google');
+  } catch (e) {
+    return fail('حصلت مشكلة في تسجيل الدخول بجوجل');
+  }
+});
 
 /* ---------------- تحميل تطبيق الأندرويد ---------------- */
 const APP_APK = path.join(DATA_DIR, 'app.apk');
