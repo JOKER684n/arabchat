@@ -121,6 +121,17 @@ db.exec('CREATE TABLE IF NOT EXISTS blocks (blocker_id INTEGER NOT NULL REFERENC
 // A changed ID stays with its old owner for a while: nobody else can take it
 // the same day he lets it go.
 db.exec('CREATE TABLE IF NOT EXISTS id_holds (username_lower TEXT PRIMARY KEY, user_id INTEGER NOT NULL, until TEXT NOT NULL)');
+// How an account presents itself: a short title, an avatar frame, a name colour
+// and a badge. Nothing here is bought; the locked ones wait for a way to earn
+// them, and the server refuses them until then.
+db.exec(`CREATE TABLE IF NOT EXISTS decorations (
+  user_id INTEGER PRIMARY KEY,
+  title TEXT,
+  frame TEXT NOT NULL DEFAULT 'none',
+  name_color TEXT NOT NULL DEFAULT 'default',
+  badge TEXT NOT NULL DEFAULT 'none',
+  updated_at TEXT NOT NULL
+)`);
 db.prepare('SELECT id FROM conversations WHERE invite_token IS NULL').all().forEach(function (row) {
   db.prepare('UPDATE conversations SET invite_token = ? WHERE id = ?').run(crypto.randomBytes(6).toString('hex'), row.id);
 });
@@ -206,6 +217,8 @@ const q = {
   setReaction: db.prepare('INSERT INTO reactions (message_id, user_id, emoji, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(message_id, user_id) DO UPDATE SET emoji = excluded.emoji'),
   clearReaction: db.prepare('DELETE FROM reactions WHERE message_id = ? AND user_id = ?'),
   msgPref: db.prepare('SELECT msg_from AS value FROM users WHERE id = ?'),
+  getDecoration: db.prepare('SELECT title, frame, name_color, badge FROM decorations WHERE user_id = ?'),
+  setDecoration: db.prepare('INSERT INTO decorations (user_id, title, frame, name_color, badge, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET title = excluded.title, frame = excluded.frame, name_color = excluded.name_color, badge = excluded.badge, updated_at = excluded.updated_at'),
   idHold: db.prepare('SELECT user_id, until FROM id_holds WHERE username_lower = ?'),
   setIdHold: db.prepare('INSERT INTO id_holds (username_lower, user_id, until) VALUES (?, ?, ?) ON CONFLICT(username_lower) DO UPDATE SET user_id = excluded.user_id, until = excluded.until'),
   dropIdHold: db.prepare('DELETE FROM id_holds WHERE username_lower = ?'),
@@ -370,6 +383,27 @@ const RESERVED_IDS = ['admin', 'administrator', 'support', 'help', 'arabchat', '
   'ادارة', 'الدعم', 'دعم', 'المطور', 'مسؤول'];
 const ID_HOLD_DAYS = 30;
 
+const DECOR_FRAMES = ['none', 'violet', 'mint', 'sky', 'gold', 'rose'];
+const DECOR_COLORS = ['default', 'violet', 'mint', 'sky', 'gold', 'rose'];
+const DECOR_BADGES = ['none', 'early', 'verified'];
+// Locked until there is a way to earn them. No purchase path exists, by design.
+const DECOR_LOCKED = ['gold', 'rose'];
+
+function decorationFor(userId) {
+  const row = q.getDecoration.get(userId);
+  return {
+    title: row && row.title ? row.title : '',
+    frame: row ? row.frame : 'none',
+    nameColor: row ? row.name_color : 'default',
+    badge: row ? row.badge : 'none'
+  };
+}
+
+function withDecor(user) {
+  if (!user) return user;
+  return Object.assign({}, user, { decoration: decorationFor(user.id) });
+}
+
 function idError(username, userId) {
   const lower = String(username || '').toLowerCase();
   if (RESERVED_IDS.indexOf(lower) !== -1) return 'المعرف ده محجوز للتطبيق — اختار غيره';
@@ -421,7 +455,7 @@ function serializeMessage(row) {
     body: row.body,
     image: row.image || null,
     created_at: row.created_at,
-    from: sender ? { id: sender.id, username: sender.username, avatar: sender.avatar || null, verified: !!sender.verified, last_seen: sender.last_seen || null } : { id: row.sender_id, username: '؟' },
+    from: sender ? withDecor({ id: sender.id, username: sender.username, avatar: sender.avatar || null, verified: !!sender.verified, last_seen: sender.last_seen || null }) : { id: row.sender_id, username: '؟' },
     audio: row.audio || null,
     deliveredAt: row.delivered_at || null,
     readAt: row.read_at || null,
@@ -493,7 +527,7 @@ app.post('/api/logout', (req, res) => {
   res.json({ ok: true });
 });
 
-app.get('/api/me', requireUser, (req, res) => res.json({ user: req.user }));
+app.get('/api/me', requireUser, (req, res) => res.json({ user: withDecor(req.user) }));
 
 // Explains "the call never rang": my own socket count, live sockets per user,
 // and the last call attempts with how many sockets the callee had.
@@ -522,7 +556,7 @@ app.get('/api/users', requireUser, (req, res) => {
   // search a username; shorter input returns nothing, so the user base cannot be
   // walked one letter at a time.
   const raw = String((req.query && req.query.q) || '').trim().toLowerCase();
-  if (!raw) return res.json({ users: q.listKnownUsers.all(req.user.id, req.user.id, req.user.id, req.user.id) });
+  if (!raw) return res.json({ users: q.listKnownUsers.all(req.user.id, req.user.id, req.user.id, req.user.id).map(withDecor) });
   // No directory and no name search: a stranger cannot be found by typing a name.
   // Finding a person by their exact ArabChat ID or phone comes with that feature.
   return res.json({ users: [] });
@@ -548,7 +582,7 @@ function conversationView(row) {
     createdAt: row.created_at || null,
     postCount: q.conversationPostCount.get(row.id).n,
     locked: !!row.locked,
-    members: members,
+    members: members.map(withDecor),
     role: row.role
   };
 }
@@ -863,6 +897,40 @@ app.get('/api/unread', requireUser, (req, res) => {
 });
 
 /* ---------------- الملف الشخصي ---------------- */
+app.get('/api/decorations', requireUser, (req, res) => {
+  res.json({
+    frames: DECOR_FRAMES,
+    colors: DECOR_COLORS,
+    badges: DECOR_BADGES,
+    locked: DECOR_LOCKED,
+    mine: decorationFor(req.user.id)
+  });
+});
+
+app.patch('/api/me/decoration', requireUser, (req, res) => {
+  const body = req.body || {};
+  const current = decorationFor(req.user.id);
+  const next = {
+    title: body.title === undefined ? current.title : cleanText(body.title, 20),
+    frame: body.frame === undefined ? current.frame : String(body.frame),
+    nameColor: body.nameColor === undefined ? current.nameColor : String(body.nameColor),
+    badge: body.badge === undefined ? current.badge : String(body.badge)
+  };
+  if (DECOR_FRAMES.indexOf(next.frame) === -1) return res.status(400).json({ error: 'الإطار غير معروف' });
+  if (DECOR_COLORS.indexOf(next.nameColor) === -1) return res.status(400).json({ error: 'اللون غير معروف' });
+  if (DECOR_BADGES.indexOf(next.badge) === -1) return res.status(400).json({ error: 'الشارة غير معروفة' });
+  if (DECOR_LOCKED.indexOf(next.frame) !== -1 || DECOR_LOCKED.indexOf(next.nameColor) !== -1) {
+    return res.status(403).json({ error: 'ده محتاج نجوم — لسه مش متاح' });
+  }
+  // A verification badge is a claim about the account, not a colour: nobody can
+  // hand it to themselves.
+  if (next.badge === 'verified' && !req.user.verified) {
+    return res.status(403).json({ error: 'شارة التوثيق مش بتتظبط من هنا' });
+  }
+  q.setDecoration.run(req.user.id, next.title, next.frame, next.nameColor, next.badge, new Date().toISOString());
+  res.json({ decoration: decorationFor(req.user.id) });
+});
+
 app.patch('/api/me', requireUser, (req, res) => {
   const body = req.body || {};
   if (body.username != null) {
