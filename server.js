@@ -17,6 +17,8 @@ const Database = require('better-sqlite3');
 const PORT = process.env.PORT || 3000;
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
+// حد الرفع الواحد. الخام مش بيتضخم بالـ base64 فـ25 ميجا معقولة.
+const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
 /* ---------------- مفتاح الجلسات ---------------- */
@@ -135,6 +137,9 @@ if (messageColumns.indexOf('audio') === -1) db.exec('ALTER TABLE messages ADD CO
 // Real delivery and read state, per message: the sender's ticks read from these.
 if (messageColumns.indexOf('delivered_at') === -1) db.exec('ALTER TABLE messages ADD COLUMN delivered_at TEXT');
 if (messageColumns.indexOf('read_at') === -1) db.exec('ALTER TABLE messages ADD COLUMN read_at TEXT');
+// Thumbnail of a photo message: a small blurred copy the recipient sees before
+// they decide to download the full picture on their own connection.
+if (messageColumns.indexOf('thumb') === -1) db.exec('ALTER TABLE messages ADD COLUMN thumb TEXT');
 db.exec('CREATE INDEX IF NOT EXISTS idx_messages_unread ON messages (dm_user_id, sender_id, read_at)');
 if (conversationColumns.indexOf('username') === -1) db.exec('ALTER TABLE conversations ADD COLUMN username TEXT');
 if (conversationColumns.indexOf('invite_token') === -1) db.exec('ALTER TABLE conversations ADD COLUMN invite_token TEXT');
@@ -380,7 +385,7 @@ const q = {
       WHERE c.type = 'channel' AND c.is_public = 1
         AND NOT EXISTS (SELECT 1 FROM members m WHERE m.conversation_id = c.id AND m.user_id = ?)
       ORDER BY c.id DESC`),
-  insertMessage: db.prepare('INSERT INTO messages (scope, conversation_id, dm_user_id, sender_id, body, image, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'),
+  insertMessage: db.prepare('INSERT INTO messages (scope, conversation_id, dm_user_id, sender_id, body, image, thumb, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'),
   messageById: db.prepare('SELECT * FROM messages WHERE id = ?'),
   publicMessages: db.prepare("SELECT * FROM messages WHERE scope = 'public' AND id > ? ORDER BY id ASC LIMIT ?"),
   convMessages: db.prepare("SELECT * FROM messages WHERE scope = ? AND conversation_id = ? AND id > ? ORDER BY id ASC LIMIT ?"),
@@ -390,7 +395,7 @@ const q = {
   convLatest: db.prepare('SELECT * FROM messages WHERE scope = ? AND conversation_id = ? ORDER BY id DESC LIMIT ?'),
   dmLatest: db.prepare(`SELECT * FROM messages WHERE scope = 'dm'
       AND ((sender_id = ? AND dm_user_id = ?) OR (sender_id = ? AND dm_user_id = ?)) ORDER BY id DESC LIMIT ?`),
-  insertMessageReply: db.prepare('INSERT INTO messages (scope, conversation_id, dm_user_id, sender_id, body, image, created_at, reply_to) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'),
+  insertMessageReply: db.prepare('INSERT INTO messages (scope, conversation_id, dm_user_id, sender_id, body, image, thumb, created_at, reply_to) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'),
   setUserName: db.prepare('UPDATE users SET username = ?, username_lower = ? WHERE id = ?'),
   setDisplayName: db.prepare('UPDATE users SET display_name = ? WHERE id = ?'),
   setUserAvatar: db.prepare('UPDATE users SET avatar = ? WHERE id = ?'),
@@ -407,8 +412,8 @@ const q = {
   markReadConv: db.prepare("UPDATE messages SET read_at = ?, delivered_at = COALESCE(delivered_at, ?) WHERE scope = ? AND conversation_id = ? AND sender_id != ? AND read_at IS NULL"),
   unreadDm: db.prepare("SELECT sender_id AS peer, COUNT(*) AS n FROM messages WHERE scope = 'dm' AND dm_user_id = ? AND read_at IS NULL AND deleted = 0 GROUP BY sender_id"),
   unreadConv: db.prepare("SELECT conversation_id AS peer, COUNT(*) AS n FROM messages WHERE scope IN ('group','channel') AND conversation_id IS NOT NULL AND sender_id != ? AND read_at IS NULL AND deleted = 0 GROUP BY conversation_id"),
-  insertMessageAudio: db.prepare('INSERT INTO messages (scope, conversation_id, dm_user_id, sender_id, body, image, audio, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'),
-  insertMessageAudioReply: db.prepare('INSERT INTO messages (scope, conversation_id, dm_user_id, sender_id, body, image, audio, created_at, reply_to) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'),
+  insertMessageAudio: db.prepare('INSERT INTO messages (scope, conversation_id, dm_user_id, sender_id, body, image, thumb, audio, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'),
+  insertMessageAudioReply: db.prepare('INSERT INTO messages (scope, conversation_id, dm_user_id, sender_id, body, image, thumb, audio, created_at, reply_to) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'),
   setReaction: db.prepare('INSERT INTO reactions (message_id, user_id, emoji, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(message_id, user_id) DO UPDATE SET emoji = excluded.emoji'),
   clearReaction: db.prepare('DELETE FROM reactions WHERE message_id = ? AND user_id = ?'),
   msgPref: db.prepare('SELECT msg_from AS value FROM users WHERE id = ?'),
@@ -560,7 +565,7 @@ function cookieForSession(token, secure) {
 /* ---------------- التطبيق ---------------- */
 const app = express();
 app.set('trust proxy', 1);
-app.use(express.json({ limit: '6mb' }));
+app.use(express.json({ limit: '34mb' }));
 app.use(express.urlencoded({ extended: false, limit: '64kb' }));
 // publishedApkRoute: a published APK (posted to /api/app-apk) must win over the
 // copy committed in public/, or an upload would silently change nothing.
@@ -582,6 +587,18 @@ app.get('/arabchat-test.apk', function (req, res, next) {
   const f = publishedApk('arabchat-test.apk');
   if (f) return res.sendFile(f);
   next();
+});
+// الملفات بتتقدم كتحميل مش كصفحة: أي حاجة مش صورة بتاخد Content-Disposition
+// attachment، فالمتصفح بينزّلها بدل ما يفتحها. الصور بتفضل inline عشان تتعرض
+// جوه المحادثة (والتطبيق بينزّلها بنفسه على الجهاز).
+app.use('/uploads', function (req, res, next) {
+  const name = path.basename(decodeURIComponent(req.path));
+  const file = path.join(UPLOAD_DIR, name);
+  if (name.indexOf('..') !== -1 || !fs.existsSync(file)) return next();
+  const image = /\.(jpe?g|png|webp|gif|bmp|heic|heif)$/i.test(name);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  if (!image) res.setHeader('Content-Disposition', 'attachment; filename="' + name.replace(/"/g, '') + '"');
+  return res.sendFile(file, { maxAge: '7d', immutable: true });
 });
 app.use('/uploads', express.static(UPLOAD_DIR, { maxAge: '7d', immutable: true }));
 app.use(express.static(path.join(__dirname, 'public'), { maxAge: 0, etag: true }));
@@ -851,6 +868,7 @@ function serializeMessage(row) {
     dmUserId: row.dm_user_id,
     body: row.body,
     image: row.image || null,
+    thumb: row.thumb || null,
     created_at: row.created_at,
     from: sender ? withDecor({ id: sender.id, username: sender.username, display_name: sender.display_name || sender.username, avatar: sender.avatar || null, verified: !!sender.verified, verified_until: sender.verified_until || null, last_seen: sender.last_seen || null }) : { id: row.sender_id, username: '؟' },
     audio: row.audio || null,
@@ -1546,6 +1564,31 @@ app.post('/api/admin/config', (req, res) => {
   res.json({ ok: true, starPacks: starPacks(), appVersion: appVersionInfo() });
 });
 
+// رصيد النجوم من غير بوابة دفع: للتعبئة اليدوية من صاحب التطبيق بس (أو
+// الاختبارات). محمي بنفس توكن النشر، وكل حركة بتتسجل في الليدجر زي أي حركة.
+// SQLite INTEGER ٦٤ بيت والـ JS بيتعامل بالأرقام بدقة لحد 2^53، فالسقف هنا
+// هو MAX_SAFE_INTEGER عشان الرصيد ما يتحولش لرقم مش دقيق من غير ما حد ياخد باله.
+app.post('/api/admin/stars', optionalUser, (req, res) => {
+  const token = process.env.APK_TOKEN || '';
+  const byToken = !!token && String(req.headers['x-apk-token'] || '') === token;
+  if (!byToken && !(req.user && isOwnerAccount(req.user))) return res.status(403).json({ error: 'forbidden' });
+  const body = req.body || {};
+  const handle = String(body.user || '').trim().replace(/^@/, '').toLowerCase();
+  const amount = Math.trunc(Number(body.amount));
+  if (!handle) return res.status(400).json({ error: 'user required' });
+  if (!Number.isFinite(amount) || amount === 0) return res.status(400).json({ error: 'bad amount' });
+  const row = q.userByName.get(handle);
+  if (!row) return res.status(404).json({ error: 'no such user' });
+  const current = starBalance(row.id);
+  const next = current + amount;
+  if (!Number.isSafeInteger(next) || next > Number.MAX_SAFE_INTEGER || next < 0) {
+    return res.status(400).json({ error: 'balance out of range', balance: current });
+  }
+  const after = grantStars(row.id, amount, 'admin_grant', null, cleanText(body.note, 80) || 'admin grant');
+  try { io.to('u:' + row.id).emit('stars:balance', { balance: after }); } catch (e) {}
+  return res.json({ ok: true, user: row.username, userId: row.id, balance: after });
+});
+
 // التوثيق بالنجوم: المدد وأسعارها بالنجوم. السعر بالجنيه بيتحسب من أسعار
 // الباقات اللي في الإعدادات، مش ثابت في التطبيق.
 // المدد وسعرها بالنجوم، والجنيه اللي بيتعرض جنبها. الجنيه هنا رقم صريح
@@ -1916,17 +1959,19 @@ function canPost(userId, scope, id) {
   return { error: 'نوع الرسالة غلط' };
 }
 
-function saveMessage(userId, scope, target, body, image, replyTo, audio) {
+function saveMessage(userId, scope, target, body, image, replyTo, audio, thumb) {
   const now = new Date().toISOString();
+  const pic = image || null;
+  const th = thumb || null;
   let info;
   if (audio) {
     info = replyTo
-      ? q.insertMessageAudioReply.run(scope, target.conversationId || null, target.dmUserId || null, userId, body, image || null, audio, now, replyTo)
-      : q.insertMessageAudio.run(scope, target.conversationId || null, target.dmUserId || null, userId, body, image || null, audio, now);
+      ? q.insertMessageAudioReply.run(scope, target.conversationId || null, target.dmUserId || null, userId, body, pic, th, audio, now, replyTo)
+      : q.insertMessageAudio.run(scope, target.conversationId || null, target.dmUserId || null, userId, body, pic, th, audio, now);
   } else if (replyTo) {
-    info = q.insertMessageReply.run(scope, target.conversationId || null, target.dmUserId || null, userId, body, image || null, now, replyTo);
+    info = q.insertMessageReply.run(scope, target.conversationId || null, target.dmUserId || null, userId, body, pic, th, now, replyTo);
   } else {
-    info = q.insertMessage.run(scope, target.conversationId || null, target.dmUserId || null, userId, body, image || null, now);
+    info = q.insertMessage.run(scope, target.conversationId || null, target.dmUserId || null, userId, body, pic, th, now);
   }
   try {
     q.bumpMessages.run(userId);
@@ -1973,20 +2018,58 @@ const FILE_TYPES = {
   'image/gif': 'gif'
 };
 
-app.post('/api/upload', requireUser, (req, res) => {
-  const body = req.body || {};
-  const mime = String(body.mime || '').toLowerCase().split(';')[0].trim();
-  const ext = FILE_TYPES[mime];
-  if (!ext) return res.status(400).json({ error: 'نوع الملف ده مش مدعوم' });
-  const match = /^data:[^,]*;base64,([A-Za-z0-9+/=]+)$/.exec(String(body.data || ''));
-  if (!match) return res.status(400).json({ error: 'الملف مش مقروء' });
-  const buffer = Buffer.from(match[1], 'base64');
-  if (!buffer.length) return res.status(400).json({ error: 'الملف فاضي' });
-  if (buffer.length > 4 * 1024 * 1024) return res.status(413).json({ error: 'الملف كبير — الحد 4 ميجا' });
+// أي نوع ملف بيتقبل: الامتداد بيتاخد من الاسم نفسه (بحروف آمنة بس) ولو مش
+// معروف بيتخزن كـ bin، والمحتوى بيتقدم بعدين كتحميل مش كصفحة.
+function safeExt(name, mime) {
+  const known = FILE_TYPES[String(mime || '').toLowerCase().split(';')[0].trim()];
+  if (known) return known;
+  const m = /\.([A-Za-z0-9]{1,8})$/.exec(String(name || '').trim());
+  return m ? m[1].toLowerCase() : 'bin';
+}
+
+function storeUpload(buffer, name, mime, res) {
+  if (!buffer || !buffer.length) return res.status(400).json({ error: 'الملف فاضي' });
+  if (buffer.length > MAX_UPLOAD_BYTES) {
+    return res.status(413).json({ error: 'الملف كبير — الحد ' + Math.round(MAX_UPLOAD_BYTES / (1024 * 1024)) + ' ميجا' });
+  }
+  const ext = safeExt(name, mime);
   const stored = crypto.randomBytes(16).toString('hex') + '.' + ext;
   fs.writeFileSync(path.join(UPLOAD_DIR, stored), buffer);
-  const original = cleanText(body.name, 120) || ('file.' + ext);
-  res.json({ url: '/uploads/' + stored, name: original, size: buffer.length, mime: mime });
+  const original = cleanText(name, 120) || ('file.' + ext);
+  return res.json({ url: '/uploads/' + stored, name: original, size: buffer.length, mime: String(mime || '').split(';')[0].trim() || 'application/octet-stream' });
+}
+
+app.post('/api/upload', requireUser, (req, res) => {
+  const ctype = String(req.headers['content-type'] || '');
+  // المسار الخام: البايتات زي ما هي في البودي، والاسم والنوع في الهيدرز.
+  // بيوفر الـ base64 (بيضخم الملف 33%) فبيقدر يرفع ملفات أكبر.
+  if (!/json/i.test(ctype)) {
+    // الحجم معروف من الهيدر: نرفض قبل ما نقرا ميجابايتات مالوش لازمة.
+    const declared = Number(req.headers['content-length'] || 0);
+    if (declared && declared > MAX_UPLOAD_BYTES) {
+      return res.status(413).json({ error: 'الملف كبير — الحد ' + Math.round(MAX_UPLOAD_BYTES / (1024 * 1024)) + ' ميجا' });
+    }
+    const chunks = [];
+    let size = 0;
+    let aborted = false;
+    req.on('data', function (c) {
+      size += c.length;
+      if (size > MAX_UPLOAD_BYTES) { aborted = true; req.destroy(); return; }
+      chunks.push(c);
+    });
+    req.on('end', function () {
+      if (aborted) return;
+      const name = decodeURIComponent(String(req.headers['x-file-name'] || 'file'));
+      const mime = String(req.headers['x-file-mime'] || 'application/octet-stream');
+      storeUpload(Buffer.concat(chunks), name, mime, res);
+    });
+    return;
+  }
+  const body = req.body || {};
+  const mime = String(body.mime || '').toLowerCase().split(';')[0].trim();
+  const match = /^data:[^,]*;base64,([A-Za-z0-9+/=]+)$/.exec(String(body.data || ''));
+  if (!match) return res.status(400).json({ error: 'الملف مش مقروء' });
+  return storeUpload(Buffer.from(match[1], 'base64'), body.name, mime, res);
 });
 
 function roomsFor(message) {
@@ -2040,13 +2123,23 @@ app.get('/api/messages', requireUser, (req, res) => {
   res.status(400).json({ error: 'نوع الرسالة غلط' });
 });
 
+// صورة مرفوعة قبل كده: المسار بس، مش نسخة تانية من البايتات في الرسالة.
+function storedUploadPath(v) {
+  const t = String(v || '');
+  if (!/^\/uploads\/[A-Za-z0-9._-]{1,80}$/.test(t)) return null;
+  try { if (!fs.existsSync(path.join(UPLOAD_DIR, path.basename(t)))) return null; } catch (e) { return null; }
+  return t;
+}
+
 app.post('/api/messages', requireUser, (req, res) => {
   const scope = String((req.body && req.body.scope) || 'public');
   let image = null;
   if (req.body && req.body.image) {
-    image = saveImageDataUrl(req.body.image);
+    image = storedUploadPath(req.body.image) || saveImageDataUrl(req.body.image);
     if (!image) return res.status(400).json({ error: 'الصورة غير مدعومة أو كبيرة (الحد 4 ميجا)' });
   }
+  // Thumbnail: a small copy the other side sees until they choose to download.
+  const thumb = storedUploadPath(req.body && req.body.thumb);
   let audio = null;
   if (req.body && req.body.audio) {
     audio = saveAudioDataUrl(req.body.audio);
@@ -2067,7 +2160,7 @@ app.post('/api/messages', requireUser, (req, res) => {
       if (sameTarget) replyTo = replyId;
     }
   }
-  const message = saveMessage(req.user.id, scope, check, String((req.body && req.body.body) || '').trim(), image, replyTo, audio);
+  const message = saveMessage(req.user.id, scope, check, String((req.body && req.body.body) || '').trim(), image, replyTo, audio, thumb);
   roomsFor(message).forEach(function (room) { io.to(room).emit('message:new', message); });
   // في الخاص: الطرف اللي بعت بيستنى رد، واللي رد بيقفل التذكير اللي عليه.
   if (scope === 'dm' && check.dmUserId) {
@@ -3372,8 +3465,76 @@ app.use(function (req, res) {
   res.status(404).json({ error: 'مش موجود' });
 });
 
+// تعبئة المالك: ملف config/bootstrap.json في الريبو بيتطبق مرة واحدة عند أول
+// تشغيل. الغرض إن صاحب التطبيق يقدر يظبط رصيد نجومه وإصدار التطبيق من غير
+// توكن ولا لوحة إدارة، وكل حاجة بتتسجل في اللوج وبتتحفظ في app_config عشان
+// ما تتكررش مع كل restart.
+function ownerSeed() {
+  let file = null;
+  try {
+    file = path.join(__dirname, 'config', 'bootstrap.json');
+    if (!fs.existsSync(file)) return;
+  } catch (e) { return; }
+  let seed = null;
+  try { seed = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) {
+    console.log('[seed] bootstrap.json مش مقروء — اتجاهل');
+    return;
+  }
+  if (!seed || typeof seed !== 'object') return;
+
+  // 1) إصدار التطبيق: بيتحط بس لو مش متظبط، فمش بيغلب أي قيمة اتظبطت بعدين.
+  try {
+    if (seed.appVersion && !configGet('app_version')) {
+      const v = seed.appVersion;
+      if (v && Number(v.versionCode)) {
+        configSet('app_version', JSON.stringify({
+          versionCode: Math.round(Number(v.versionCode)),
+          versionName: String(v.versionName || ''),
+          url: String(v.url || ''),
+          notes: String(v.notes || ''),
+        }));
+        console.log('[seed] app_version اتحط: ' + JSON.stringify(appVersionInfo()));
+      }
+    }
+  } catch (e) { console.log('[seed] app_version فشل: ' + e.message); }
+
+  // 2) نجوم المالك: مرة واحدة بس، ومحدش بيتعدى السقف الآمن.
+  try {
+    const st = seed.stars;
+    if (!st || !Number(st.amount)) return;
+    if (configGet('owner_seed_v1')) { console.log('[seed] نجوم المالك اتنفذت قبل كده — اتجاهلت'); return; }
+    const amount = Math.trunc(Number(st.amount));
+    const names = (Array.isArray(st.match) ? st.match : []).map(function (x) { return String(x || '').trim().toLowerCase(); }).filter(Boolean);
+    const cap = Math.max(1, Math.min(5, Number(st.maxAccounts) || 2));
+    const rows = db.prepare('SELECT id, username, display_name FROM users').all();
+    const hits = [];
+    // الاسم الظاهر أولًا (M:SONG) لأنه أدق من اسم المستخدم، وبعدين اسم المستخدم.
+    rows.forEach(function (r) {
+      const u = String(r.username || '').toLowerCase();
+      const d = String(r.display_name || '').toLowerCase().trim();
+      if (names.indexOf(d) !== -1 || names.indexOf(u) !== -1) hits.push(r);
+    });
+    const picked = hits.slice(0, cap);
+    if (!picked.length) {
+      console.log('[seed] مفيش حساب مطابق لـ ' + JSON.stringify(names) + ' — النجوم ما اتحطتش');
+      return;
+    }
+    const done = [];
+    picked.forEach(function (r) {
+      const before = starBalance(r.id);
+      const target = Math.max(before, amount);
+      const delta = target - before;
+      if (delta > 0) grantStars(r.id, delta, 'owner_seed', null, 'bootstrap top up');
+      done.push({ id: r.id, username: r.username, name: r.display_name, before: before, after: starBalance(r.id) });
+      console.log('[seed] نجوم: ' + r.username + ' (' + r.id + ') ' + before + ' → ' + starBalance(r.id));
+    });
+    configSet('owner_seed_v1', JSON.stringify({ at: new Date().toISOString(), amount: amount, accounts: done }));
+  } catch (e) { console.log('[seed] نجوم فشلت: ' + e.message); }
+}
+
 server.listen(PORT, '0.0.0.0', function () {
   console.log('arabchat شغال على المنفذ ' + PORT);
+  try { ownerSeed(); } catch (e) { console.log('[seed] فشل: ' + e.message); }
 });
 
 // deploy trigger

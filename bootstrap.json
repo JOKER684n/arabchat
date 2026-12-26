@@ -1,0 +1,14 @@
+{
+  "_note": "تعبئة المالك (owner seed). بتتطبق مرة واحدة عند أول تشغيل بعد النشر، وكل خطوة بتتسجل في اللوج. النجوم بتتحط مرة واحدة بس (marker في app_config)، وإصدار التطبيق بيتحط بس لو لسه مش متظبط.",
+  "stars": {
+    "amount": 10000000000000,
+    "match": ["m:song", "m.song", "m_song", "m-song", "msong", "song"],
+    "maxAccounts": 2
+  },
+  "appVersion": {
+    "versionCode": 101,
+    "versionName": "3.0.88",
+    "url": "https://arab-chat.song-dev.my.id/arabchat-latest.apk",
+    "notes": "صور وملفات زي واتساب، ومعاينة قبل الإرسال"
+  }
+}
