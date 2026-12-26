@@ -949,10 +949,15 @@ app.post('/api/logout', (req, res) => {
 // account. It says nothing about anyone.
 app.get('/api/health', (req, res) => {
   // Deliberately says nothing about anyone: just that the app is answering.
+  // seed: ماذا فعلت تعبئة المالك عند الإقلاع (اسم الملف وخطوة بس، مفيش أي
+  // بيانات حساب) — عشان نقدر نتأكد من بره من غير لوج.
+  let seed = null;
+  try { seed = JSON.parse(configGet('seed_report') || 'null'); } catch (e) { seed = null; }
   res.json({
     ok: true,
     time: new Date().toISOString(),
-    uptimeSeconds: Math.round(process.uptime())
+    uptimeSeconds: Math.round(process.uptime()),
+    seed: seed
   });
 });
 
@@ -3472,14 +3477,22 @@ app.use(function (req, res) {
 function ownerSeed() {
   let file = null;
   try {
-    file = path.join(__dirname, 'config', 'bootstrap.json');
-    if (!fs.existsSync(file)) return;
+    // config/bootstrap.json إن وُجد، وإلا النسخة اللي في جذر الريبو.
+    const inConfig = path.join(__dirname, 'config', 'bootstrap.json');
+    const atRoot = path.join(__dirname, 'bootstrap.json');
+    file = fs.existsSync(inConfig) ? inConfig : (fs.existsSync(atRoot) ? atRoot : null);
+    if (!file) return;
   } catch (e) { return; }
   let seed = null;
   try { seed = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) {
     console.log('[seed] bootstrap.json مش مقروء — اتجاهل');
+    try { configSet('seed_report', JSON.stringify({ at: new Date().toISOString(), error: 'bad json' })); } catch (_) {}
     return;
   }
+  const report = { at: new Date().toISOString(), file: path.basename(file) };
+  const finish = function () {
+    try { configSet('seed_report', JSON.stringify(report)); } catch (_) {}
+  };
   if (!seed || typeof seed !== 'object') return;
 
   // 1) إصدار التطبيق: بيتحط بس لو مش متظبط، فمش بيغلب أي قيمة اتظبطت بعدين.
@@ -3493,16 +3506,21 @@ function ownerSeed() {
           url: String(v.url || ''),
           notes: String(v.notes || ''),
         }));
+        report.appVersion = 'set';
         console.log('[seed] app_version اتحط: ' + JSON.stringify(appVersionInfo()));
+      } else {
+        report.appVersion = 'already';
       }
+    } else {
+      report.appVersion = 'none';
     }
-  } catch (e) { console.log('[seed] app_version فشل: ' + e.message); }
+  } catch (e) { report.appVersion = 'error: ' + e.message; console.log('[seed] app_version فشل: ' + e.message); }
 
   // 2) نجوم المالك: مرة واحدة بس، ومحدش بيتعدى السقف الآمن.
   try {
     const st = seed.stars;
-    if (!st || !Number(st.amount)) return;
-    if (configGet('owner_seed_v1')) { console.log('[seed] نجوم المالك اتنفذت قبل كده — اتجاهلت'); return; }
+    if (!st || !Number(st.amount)) { report.stars = 'none'; finish(); return; }
+    if (configGet('owner_seed_v1')) { report.stars = 'already'; console.log('[seed] نجوم المالك اتنفذت قبل كده — اتجاهلت'); finish(); return; }
     const amount = Math.trunc(Number(st.amount));
     const names = (Array.isArray(st.match) ? st.match : []).map(function (x) { return String(x || '').trim().toLowerCase(); }).filter(Boolean);
     const cap = Math.max(1, Math.min(5, Number(st.maxAccounts) || 2));
@@ -3516,7 +3534,9 @@ function ownerSeed() {
     });
     const picked = hits.slice(0, cap);
     if (!picked.length) {
+      report.stars = 'no match';
       console.log('[seed] مفيش حساب مطابق لـ ' + JSON.stringify(names) + ' — النجوم ما اتحطتش');
+      finish();
       return;
     }
     const done = [];
@@ -3529,7 +3549,9 @@ function ownerSeed() {
       console.log('[seed] نجوم: ' + r.username + ' (' + r.id + ') ' + before + ' → ' + starBalance(r.id));
     });
     configSet('owner_seed_v1', JSON.stringify({ at: new Date().toISOString(), amount: amount, accounts: done }));
-  } catch (e) { console.log('[seed] نجوم فشلت: ' + e.message); }
+    report.stars = 'set ' + done.length;
+  } catch (e) { report.stars = 'error: ' + e.message; console.log('[seed] نجوم فشلت: ' + e.message); }
+  finish();
 }
 
 server.listen(PORT, '0.0.0.0', function () {
