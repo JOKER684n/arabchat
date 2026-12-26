@@ -365,9 +365,7 @@ const q = {
                       WHERE m2.conversation_id IN (SELECT conversation_id FROM members WHERE user_id = ?))
         )
       ORDER BY u.username_lower`),
-  searchUsers: db.prepare(`SELECT id, username, avatar, verified, last_seen FROM users
-      WHERE id != ? AND username_lower LIKE ? ESCAPE '\\'
-      ORDER BY username_lower LIMIT 20`),
+  userByArabchatId: db.prepare('SELECT id FROM users WHERE arabchat_id = ?'),
   insertConversation: db.prepare('INSERT INTO conversations (type, name, owner_id, created_at) VALUES (?, ?, ?, ?)'),
   conversationById: db.prepare('SELECT * FROM conversations WHERE id = ?'),
   addMember: db.prepare('INSERT OR IGNORE INTO members (conversation_id, user_id, role, created_at) VALUES (?, ?, ?, ?)'),
@@ -766,6 +764,25 @@ function publicProfileLink(handle) {
   return host + '/u/' + encodeURIComponent(String(handle || ''));
 }
 
+// اللي بيطلع لأي حد تاني: حقول عامة بس. صف المستخدم كامل فيه الهاش والإيميل
+// وأشياء مالهاش لازمة بره السيرفر، فمابنمررهوش زي ما هو.
+function publicUser(row) {
+  if (!row) return null;
+  return withDecor({
+    id: row.id,
+    username: row.username,
+    display_name: row.display_name,
+    arabchat_id: row.arabchat_id,
+    mood: row.mood,
+    welcome: row.welcome,
+    avatar: row.avatar || null,
+    verified: !!row.verified,
+    verified_until: row.verified_until || null,
+    last_seen: row.last_seen || null,
+    created_at: row.created_at || null,
+  });
+}
+
 function withDecor(user) {
   if (!user) return user;
   return Object.assign({}, user, {
@@ -1025,14 +1042,26 @@ app.get('/api/call-diag', requireUser, (req, res) => {
 });
 
 app.get('/api/users', requireUser, (req, res) => {
-  // No query: only people this account already talks to. Two or more characters
-  // search a username; shorter input returns nothing, so the user base cannot be
-  // walked one letter at a time.
-  const raw = String((req.query && req.query.q) || '').trim().toLowerCase();
+  // No query: only people this account already talks to.
+  const raw = String((req.query && req.query.q) || '').trim();
   if (!raw) return res.json({ users: q.listKnownUsers.all(req.user.id, req.user.id, req.user.id, req.user.id).map(withDecor) });
-  // No directory and no name search: a stranger cannot be found by typing a name.
-  // Finding a person by their exact ArabChat ID or phone comes with that feature.
-  return res.json({ users: [] });
+  // البحث بالظبط بس: @المعرّف زي ما هو، أو رقم عرب شات التسع أرقام. أي حاجة
+  // أقل من كده بترجع فاضي، فمفيش دليل ولا بحث بالاسم الناقص.
+  const needle = raw.replace(/^@/, '').trim();
+  if (!needle) return res.json({ users: [] });
+  let row = null;
+  if (/^[0-9]{9}$/.test(needle)) {
+    const hit = q.userByArabchatId.get(needle);
+    if (hit) row = q.userById.get(hit.id);
+  }
+  if (!row) row = q.userByName.get(needle.toLowerCase());
+  if (!row || row.id === req.user.id) return res.json({ users: [] });
+  // اللي مخبّي نفسه (مش عايز حد يلاقيه) مايظهرش، والمحظور مايظهرش.
+  const pref = q.msgPref.get(row.id);
+  const mode = (pref && pref.value) || 'everyone';
+  if (mode === 'nobody' || mode === 'contacts') return res.json({ users: [] });
+  if (eitherBlocked(req.user.id, row.id)) return res.json({ users: [] });
+  res.json({ users: [publicUser(row)] });
 });
 
 /* ---------------- أصدقاء، متابعة، منشورات ---------------- */
