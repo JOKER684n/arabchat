@@ -1,0 +1,43 @@
+name: Promote uploaded APK to the fixed download link
+
+# جيت-هَب بيسمّي أي تحميل متكرر "arabchat-latest (N).apk"، فالوظيفة دي بتنسخ أحدث
+# نسخة مرفوعة (أكبر من 1MB) على الاسم الثابت arabchat-latest.apk بعد كل رفع،
+# فاللينك الثابت يفضل محدّث من غير أي خطوة يدوية.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'public/arabchat-latest*.apk'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Copy newest uploaded APK onto the fixed name
+        run: |
+          set -euo pipefail
+          best=""
+          bestn=-1
+          for f in public/arabchat-latest*.apk; do
+            [ -f "$f" ] || continue
+            size=$(stat -c %s "$f")
+            [ "$size" -gt 1048576 ] || continue
+            base=$(basename "$f")
+            n=0
+            if [[ "$base" =~ ^arabchat-latest\ \(([0-9]+)\)\.apk$ ]]; then n=${BASH_REMATCH[1]}; fi
+            if [ "$n" -ge "$bestn" ]; then bestn=$n; best=$f; fi
+          done
+          if [ -z "$best" ]; then echo "no uploaded apk found"; exit 0; fi
+          echo "newest: $best ($bestn)"
+          if cmp -s "$best" public/arabchat-latest.apk; then echo "fixed link already current"; exit 0; fi
+          cp "$best" public/arabchat-latest.apk
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add public/arabchat-latest.apk
+          git commit -m "public: fixed link -> $(basename "$best")"
+          git push
