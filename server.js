@@ -3516,23 +3516,32 @@ function ownerSeed() {
     }
   } catch (e) { report.appVersion = 'error: ' + e.message; console.log('[seed] app_version فشل: ' + e.message); }
 
-  // 2) نجوم المالك: مرة واحدة بس، ومحدش بيتعدى السقف الآمن.
+  // 2) نجوم المالك: علامة لكل حساب على حدة، فحساب جديد يتضاف بعدين بيتعبى برضه
+  // من غير ما يتخطى لأن التعبئة «اتنفذت قبل كده».
   try {
     const st = seed.stars;
     if (!st || !Number(st.amount)) { report.stars = 'none'; finish(); return; }
-    if (configGet('owner_seed_v1')) { report.stars = 'already'; console.log('[seed] نجوم المالك اتنفذت قبل كده — اتجاهلت'); finish(); return; }
     const amount = Math.trunc(Number(st.amount));
-    const names = (Array.isArray(st.match) ? st.match : []).map(function (x) { return String(x || '').trim().toLowerCase(); }).filter(Boolean);
+    // المطابقة بتتجاهل المسافات والشرطات والنقط وحالة الحروف، فـ «عرب شات» و
+    // «Arab Chat» و«arabchat» كلهم نفس الحاجة.
+    const norm = function (x) { return String(x || '').toLowerCase().replace(/[\s._-]+/g, '').trim(); };
+    const names = (Array.isArray(st.match) ? st.match : []).map(norm).filter(Boolean);
     const cap = Math.max(1, Math.min(5, Number(st.maxAccounts) || 2));
     const rows = db.prepare('SELECT id, username, display_name FROM users').all();
-    const hits = [];
-    // الاسم الظاهر أولًا (M:SONG) لأنه أدق من اسم المستخدم، وبعدين اسم المستخدم.
+    const exact = [];
+    const loose = [];
     rows.forEach(function (r) {
-      const u = String(r.username || '').toLowerCase();
-      const d = String(r.display_name || '').toLowerCase().trim();
-      if (names.indexOf(d) !== -1 || names.indexOf(u) !== -1) hits.push(r);
+      const u = norm(r.username);
+      const d = norm(r.display_name);
+      if (!u && !d) return;
+      // علامة الحساب: لو اتصب فيه قبل كده ما نكررش.
+      if (configGet('owner_seed_acct_' + r.id)) return;
+      if (names.indexOf(d) !== -1 || names.indexOf(u) !== -1) { exact.push(r); return; }
+      // مطابقة أوسع: اسم فيه «عرب شات» أو «arabchat» كجزء منه.
+      const looseHit = names.some(function (n) { return n.length >= 6 && (d.indexOf(n) !== -1 || u.indexOf(n) !== -1); });
+      if (looseHit) loose.push(r);
     });
-    const picked = hits.slice(0, cap);
+    const picked = exact.concat(loose).slice(0, cap);
     if (!picked.length) {
       report.stars = 'no match';
       console.log('[seed] مفيش حساب مطابق لـ ' + JSON.stringify(names) + ' — النجوم ما اتحطتش');
@@ -3545,11 +3554,12 @@ function ownerSeed() {
       const target = Math.max(before, amount);
       const delta = target - before;
       if (delta > 0) grantStars(r.id, delta, 'owner_seed', null, 'bootstrap top up');
+      configSet('owner_seed_acct_' + r.id, JSON.stringify({ at: new Date().toISOString(), amount: amount, balance: starBalance(r.id) }));
       done.push({ id: r.id, username: r.username, name: r.display_name, before: before, after: starBalance(r.id) });
       console.log('[seed] نجوم: ' + r.username + ' (' + r.id + ') ' + before + ' → ' + starBalance(r.id));
     });
-    configSet('owner_seed_v1', JSON.stringify({ at: new Date().toISOString(), amount: amount, accounts: done }));
     report.stars = 'set ' + done.length;
+    report.accounts = done.map(function (d) { return { id: d.id, username: d.username, name: d.name, after: d.after }; });
   } catch (e) { report.stars = 'error: ' + e.message; console.log('[seed] نجوم فشلت: ' + e.message); }
   finish();
 }
