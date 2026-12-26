@@ -121,6 +121,16 @@ db.exec('CREATE TABLE IF NOT EXISTS blocks (blocker_id INTEGER NOT NULL REFERENC
 // A changed ID stays with its old owner for a while: nobody else can take it
 // the same day he lets it go.
 db.exec('CREATE TABLE IF NOT EXISTS id_holds (username_lower TEXT PRIMARY KEY, user_id INTEGER NOT NULL, until TEXT NOT NULL)');
+// A private name one account keeps for another. It belongs to the owner only:
+// it is never attached to the other person's user object, a message, a member
+// list or anything they receive.
+db.exec(`CREATE TABLE IF NOT EXISTS nicknames (
+  owner_id INTEGER NOT NULL,
+  target_id INTEGER NOT NULL,
+  name TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (owner_id, target_id)
+)`);
 // How an account presents itself: a short title, an avatar frame, a name colour
 // and a badge. Nothing here is bought; the locked ones wait for a way to earn
 // them, and the server refuses them until then.
@@ -219,6 +229,9 @@ const q = {
   msgPref: db.prepare('SELECT msg_from AS value FROM users WHERE id = ?'),
   getDecoration: db.prepare('SELECT title, frame, name_color, badge FROM decorations WHERE user_id = ?'),
   setDecoration: db.prepare('INSERT INTO decorations (user_id, title, frame, name_color, badge, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET title = excluded.title, frame = excluded.frame, name_color = excluded.name_color, badge = excluded.badge, updated_at = excluded.updated_at'),
+  myNicknames: db.prepare('SELECT target_id, name FROM nicknames WHERE owner_id = ?'),
+  setNickname: db.prepare('INSERT INTO nicknames (owner_id, target_id, name, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(owner_id, target_id) DO UPDATE SET name = excluded.name, updated_at = excluded.updated_at'),
+  clearNickname: db.prepare('DELETE FROM nicknames WHERE owner_id = ? AND target_id = ?'),
   idHold: db.prepare('SELECT user_id, until FROM id_holds WHERE username_lower = ?'),
   setIdHold: db.prepare('INSERT INTO id_holds (username_lower, user_id, until) VALUES (?, ?, ?) ON CONFLICT(username_lower) DO UPDATE SET user_id = excluded.user_id, until = excluded.until'),
   dropIdHold: db.prepare('DELETE FROM id_holds WHERE username_lower = ?'),
@@ -987,6 +1000,32 @@ app.get('/api/unread', requireUser, (req, res) => {
 });
 
 /* ---------------- الملف الشخصي ---------------- */
+// Private contact names, read only through the owner's own session. Nothing
+// here ever appears in a user object or in anything the other side receives.
+app.get('/api/nicknames', requireUser, (req, res) => {
+  const rows = q.myNicknames.all(req.user.id).map(function (r) {
+    return { targetId: r.target_id, name: r.name };
+  });
+  res.json({ nicknames: rows });
+});
+
+app.put('/api/nicknames/:targetId', requireUser, (req, res) => {
+  const targetId = Number(req.params.targetId) || 0;
+  const target = q.userById.get(targetId);
+  if (!target) return res.status(404).json({ error: 'المستخدم مش موجود' });
+  if (targetId === req.user.id) return res.status(400).json({ error: 'ده اسمك انت' });
+  const name = cleanText(req.body && req.body.name, 24);
+  if (name.length < 1) return res.status(400).json({ error: 'اكتب اسم' });
+  q.setNickname.run(req.user.id, targetId, name, new Date().toISOString());
+  res.json({ targetId: targetId, name: name });
+});
+
+app.delete('/api/nicknames/:targetId', requireUser, (req, res) => {
+  const targetId = Number(req.params.targetId) || 0;
+  q.clearNickname.run(req.user.id, targetId);
+  res.json({ ok: true, targetId: targetId });
+});
+
 app.get('/api/decorations', requireUser, (req, res) => {
   res.json({
     frames: DECOR_FRAMES,
