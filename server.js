@@ -333,7 +333,7 @@ const q = {
   insertUser: db.prepare('INSERT INTO users (username, username_lower, password_hash, created_at, display_name) VALUES (?, ?, ?, ?, ?)'),
   userByName: db.prepare('SELECT * FROM users WHERE username_lower = ?'),
   userById: db.prepare('SELECT id, username, display_name, arabchat_id, mood, welcome, avatar, verified, verified_until, last_seen, msg_from, created_at FROM users WHERE id = ?'),
-  userByHandle: db.prepare('SELECT id, username, display_name, arabchat_id, mood, welcome, avatar, verified, created_at FROM users WHERE username_lower = ?'),
+  userByHandle: db.prepare('SELECT id, username, display_name, arabchat_id, mood, welcome, avatar, verified, verified_until, created_at FROM users WHERE username_lower = ?'),
   setArabchatId: db.prepare('UPDATE users SET arabchat_id = ? WHERE id = ? AND (arabchat_id IS NULL OR arabchat_id = \'\')'),
   setMood: db.prepare('UPDATE users SET mood = ? WHERE id = ?'),
   setVerifiedUntil: db.prepare('UPDATE users SET verified_until = ? WHERE id = ?'),
@@ -352,11 +352,11 @@ const q = {
   noteDel: db.prepare('DELETE FROM chat_notes WHERE user_id = ? AND scope = ? AND target_id = ?'),
   eventAdd: db.prepare('INSERT INTO user_events (user_id, kind, value, at) VALUES (?, ?, ?, ?) ON CONFLICT(user_id, kind, value) DO NOTHING'),
   eventsFor: db.prepare('SELECT kind, value, at FROM user_events WHERE user_id = ? ORDER BY at DESC, id DESC LIMIT ?'),
-  userByEmail: db.prepare('SELECT id, username, avatar, verified, last_seen, msg_from FROM users WHERE email = ?'),
+  userByEmail: db.prepare('SELECT id, username, avatar, verified, verified_until, last_seen, msg_from FROM users WHERE email = ?'),
   setUserEmail: db.prepare('UPDATE users SET email = ? WHERE id = ?'),
-  listUsers: db.prepare('SELECT id, username, avatar, verified, last_seen FROM users WHERE id != ? ORDER BY username_lower'),
+  listUsers: db.prepare('SELECT id, username, avatar, verified, verified_until, last_seen FROM users WHERE id != ? ORDER BY username_lower'),
   // Privacy: no directory. Only people the caller already shares a DM or a group with.
-  listKnownUsers: db.prepare(`SELECT DISTINCT u.id, u.username, u.avatar, u.verified, u.last_seen FROM users u
+  listKnownUsers: db.prepare(`SELECT DISTINCT u.id, u.username, u.avatar, u.verified, u.verified_until, u.last_seen FROM users u
       WHERE u.id != ?
         AND (
           u.id IN (SELECT dm_user_id FROM messages WHERE scope = 'dm' AND sender_id = ?)
@@ -370,7 +370,7 @@ const q = {
   conversationById: db.prepare('SELECT * FROM conversations WHERE id = ?'),
   addMember: db.prepare('INSERT OR IGNORE INTO members (conversation_id, user_id, role, created_at) VALUES (?, ?, ?, ?)'),
   memberRow: db.prepare('SELECT * FROM members WHERE conversation_id = ? AND user_id = ?'),
-  conversationMembers: db.prepare(`SELECT u.id, u.username, u.avatar, u.verified, u.last_seen, m.role FROM members m JOIN users u ON u.id = m.user_id
+  conversationMembers: db.prepare(`SELECT u.id, u.username, u.avatar, u.verified, u.verified_until, u.last_seen, m.role FROM members m JOIN users u ON u.id = m.user_id
       WHERE m.conversation_id = ? ORDER BY m.role = 'owner' DESC, u.username_lower`),
   myConversations: db.prepare(`SELECT c.*, m.role FROM members m JOIN conversations c ON c.id = m.conversation_id
       WHERE m.user_id = ? ORDER BY c.id DESC`),
