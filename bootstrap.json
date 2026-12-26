@@ -19,9 +19,9 @@
     "maxAccounts": 3
   },
   "appVersion": {
-    "versionCode": 106,
-    "versionName": "3.0.93",
+    "versionCode": 107,
+    "versionName": "3.0.94",
     "url": "https://arab-chat.song-dev.my.id/arabchat-latest.apk",
-    "notes": "علامات وصول وقراءة لكل رسالة، و«متصل الآن» في المحادثة"
+    "notes": "إصلاح قائمة الحذف: خيار واحد مؤهل، «حذف لدي»، وفقاعة «تم حذف هذه الرسالة»"
   }
 }
