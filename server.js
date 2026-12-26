@@ -229,9 +229,9 @@ db.exec(`
 `);
 
 const q = {
-  insertUser: db.prepare('INSERT INTO users (username, username_lower, password_hash, created_at) VALUES (?, ?, ?, ?)'),
+  insertUser: db.prepare('INSERT INTO users (username, username_lower, password_hash, created_at, display_name) VALUES (?, ?, ?, ?, ?)'),
   userByName: db.prepare('SELECT * FROM users WHERE username_lower = ?'),
-  userById: db.prepare('SELECT id, username, avatar, verified, last_seen, msg_from FROM users WHERE id = ?'),
+  userById: db.prepare('SELECT id, username, display_name, avatar, verified, last_seen, msg_from FROM users WHERE id = ?'),
   userByEmail: db.prepare('SELECT id, username, avatar, verified, last_seen, msg_from FROM users WHERE email = ?'),
   setUserEmail: db.prepare('UPDATE users SET email = ? WHERE id = ?'),
   listUsers: db.prepare('SELECT id, username, avatar, verified, last_seen FROM users WHERE id != ? ORDER BY username_lower'),
@@ -274,6 +274,7 @@ const q = {
       AND ((sender_id = ? AND dm_user_id = ?) OR (sender_id = ? AND dm_user_id = ?)) ORDER BY id DESC LIMIT ?`),
   insertMessageReply: db.prepare('INSERT INTO messages (scope, conversation_id, dm_user_id, sender_id, body, image, created_at, reply_to) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'),
   setUserName: db.prepare('UPDATE users SET username = ?, username_lower = ? WHERE id = ?'),
+  setDisplayName: db.prepare('UPDATE users SET display_name = ? WHERE id = ?'),
   setUserAvatar: db.prepare('UPDATE users SET avatar = ? WHERE id = ?'),
   setConversationName: db.prepare('UPDATE conversations SET name = ? WHERE id = ?'),
   setConversationAvatar: db.prepare('UPDATE conversations SET avatar = ? WHERE id = ?'),
@@ -680,7 +681,7 @@ function serializeMessage(row) {
     body: row.body,
     image: row.image || null,
     created_at: row.created_at,
-    from: sender ? withDecor({ id: sender.id, username: sender.username, avatar: sender.avatar || null, verified: !!sender.verified, last_seen: sender.last_seen || null }) : { id: row.sender_id, username: '؟' },
+    from: sender ? withDecor({ id: sender.id, username: sender.username, display_name: sender.display_name || sender.username, avatar: sender.avatar || null, verified: !!sender.verified, last_seen: sender.last_seen || null }) : { id: row.sender_id, username: '؟' },
     audio: row.audio || null,
     deliveredAt: row.delivered_at || null,
     readAt: row.read_at || null,
@@ -705,13 +706,13 @@ app.post('/api/register', (req, res) => {
   if (q.userByName.get(lower)) return res.status(409).json({ error: 'الاسم ده محجوز، جرب اسم تاني' });
   let info;
   try {
-    info = q.insertUser.run(username, lower, hashPassword(password), new Date().toISOString());
+    info = q.insertUser.run(username, lower, hashPassword(password), new Date().toISOString(), displayName || username);
   } catch (e) {
     return res.status(409).json({ error: 'الاسم ده محجوز، جرب اسم تاني' });
   }
   const id = Number(info.lastInsertRowid);
   res.setHeader('Set-Cookie', cookieForSession(makeSession(id), isSecure(req)));
-  res.json({ user: { id, username } });
+  res.json({ user: { id: id, username: username, display_name: displayName || username } });
 });
 
 app.post('/api/login', (req, res) => {
@@ -1495,6 +1496,13 @@ app.patch('/api/me/decoration', requireUser, (req, res) => {
 
 app.patch('/api/me', requireUser, (req, res) => {
   const body = req.body || {};
+  // The free display name is separate from the handle: it can be anything, the
+  // handle keeps the id rules.
+  if (body.display_name != null) {
+    const dn = cleanText(body.display_name, 40);
+    if (dn.length < 1) return res.status(400).json({ error: 'اكتب اسم' });
+    q.setDisplayName.run(dn, req.user.id);
+  }
   if (body.username != null) {
     const username = cleanText(body.username, 24);
     if (username.length < 2) return res.status(400).json({ error: 'الاسم قصير جداً' });
@@ -2303,7 +2311,7 @@ app.get('/auth/google/callback', async (req, res) => {
       let name = base;
       let n = 1;
       while (q.userByName.get(name.toLowerCase())) { n += 1; name = base + n; }
-      const info = q.insertUser.run(name, name.toLowerCase(), hashPassword(crypto.randomBytes(24).toString('hex')), new Date().toISOString());
+      const info = q.insertUser.run(name, name.toLowerCase(), hashPassword(crypto.randomBytes(24).toString('hex')), new Date().toISOString(), name);
       const id = Number(info.lastInsertRowid);
       q.setUserEmail.run(email, id);
       user = q.userById.get(id);
@@ -2380,7 +2388,7 @@ app.post('/api/auth/google-token', async function (req, res) {
       let name = base;
       let n = 1;
       while (q.userByName.get(name.toLowerCase())) { n += 1; name = base + n; }
-      const info = q.insertUser.run(name, name.toLowerCase(), hashPassword(crypto.randomBytes(24).toString('hex')), new Date().toISOString());
+      const info = q.insertUser.run(name, name.toLowerCase(), hashPassword(crypto.randomBytes(24).toString('hex')), new Date().toISOString(), name);
       const id = Number(info.lastInsertRowid);
       q.setUserEmail.run(email, id);
       user = q.userById.get(id);
