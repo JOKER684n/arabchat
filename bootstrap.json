@@ -19,9 +19,9 @@
     "maxAccounts": 3
   },
   "appVersion": {
-    "versionCode": 103,
-    "versionName": "3.0.90",
+    "versionCode": 104,
+    "versionName": "3.0.91",
     "url": "https://arab-chat.song-dev.my.id/arabchat-latest.apk",
-    "notes": "شكل تحميل زي واتساب، شاشة قص، وكابشن تحت صورة نضيفة"
+    "notes": "تحية حسب الوقت، خط لون ونقطة حالة في القايمة، ختم أول رسالة، ساعة الطرف التاني، إعداد أرقام عربية"
   }
 }
