@@ -414,9 +414,9 @@ const q = {
   softDeleteMessage: db.prepare("UPDATE messages SET deleted = 1, body = '', image = NULL WHERE id = ?"),
   setUserSeen: db.prepare('UPDATE users SET last_seen = ? WHERE id = ?'),
   markDeliveredDm: db.prepare("UPDATE messages SET delivered_at = ? WHERE scope = 'dm' AND dm_user_id = ? AND sender_id = ? AND delivered_at IS NULL"),
-  markReadDm: db.prepare("UPDATE messages SET read_at = ?, delivered_at = COALESCE(delivered_at, ?) WHERE scope = 'dm' AND dm_user_id = ? AND sender_id = ? AND read_at IS NULL"),
+  markReadDm: db.prepare("UPDATE messages SET read_at = ?, delivered_at = COALESCE(delivered_at, ?) WHERE scope = 'dm' AND dm_user_id = ? AND sender_id = ? AND read_at IS NULL AND id <= ?"),
   markDeliveredConv: db.prepare("UPDATE messages SET delivered_at = ? WHERE scope = ? AND conversation_id = ? AND sender_id != ? AND delivered_at IS NULL"),
-  markReadConv: db.prepare("UPDATE messages SET read_at = ?, delivered_at = COALESCE(delivered_at, ?) WHERE scope = ? AND conversation_id = ? AND sender_id != ? AND read_at IS NULL"),
+  markReadConv: db.prepare("UPDATE messages SET read_at = ?, delivered_at = COALESCE(delivered_at, ?) WHERE scope = ? AND conversation_id = ? AND sender_id != ? AND read_at IS NULL AND id <= ?"),
   unreadDm: db.prepare("SELECT sender_id AS peer, COUNT(*) AS n FROM messages WHERE scope = 'dm' AND dm_user_id = ? AND read_at IS NULL AND deleted = 0 GROUP BY sender_id"),
   unreadConv: db.prepare("SELECT conversation_id AS peer, COUNT(*) AS n FROM messages WHERE scope IN ('group','channel') AND conversation_id IS NOT NULL AND sender_id != ? AND read_at IS NULL AND deleted = 0 GROUP BY conversation_id"),
   insertMessageAudio: db.prepare('INSERT INTO messages (scope, conversation_id, dm_user_id, sender_id, body, image, thumb, audio, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'),
@@ -2119,6 +2119,21 @@ app.get('/api/overview', requireUser, (req, res) => {
   res.json({ last: last });
 });
 
+// علامات الوصول لرسايلي أنا في محادثة — التطبيق بيزامنها عند فتح المحادثة.
+app.get('/api/messages/receipts', requireUser, (req, res) => {
+  const scope = String(req.query.scope || 'dm');
+  const id = Number(req.query.id || 0) || 0;
+  let rows = [];
+  try {
+    if (scope === 'dm') {
+      rows = db.prepare("SELECT id, delivered_at, read_at FROM messages WHERE scope = 'dm' AND sender_id = ? AND dm_user_id = ? AND deleted = 0 AND (delivered_at IS NOT NULL OR read_at IS NOT NULL) ORDER BY id DESC LIMIT 300").all(req.user.id, id);
+    } else {
+      rows = db.prepare("SELECT id, delivered_at, read_at FROM messages WHERE scope = ? AND conversation_id = ? AND sender_id = ? AND deleted = 0 AND (delivered_at IS NOT NULL OR read_at IS NOT NULL) ORDER BY id DESC LIMIT 300").all(scope, id, req.user.id);
+    }
+  } catch (e) { rows = []; }
+  res.json({ receipts: rows.map(function (r) { return { id: r.id, deliveredAt: r.delivered_at || null, readAt: r.read_at || null }; }) });
+});
+
 app.get('/api/messages', requireUser, (req, res) => {
   const scope = String(req.query.scope || 'public');
   const after = Number(req.query.after || 0) || 0;
@@ -2188,13 +2203,83 @@ app.post('/api/messages', requireUser, (req, res) => {
   const quick = !!(req.body && req.body.quick) && !!audio;
   const message = saveMessage(req.user.id, scope, check, String((req.body && req.body.body) || '').trim(), image, replyTo, audio, thumb, whisper, quick);
   roomsFor(message).forEach(function (room) { io.to(room).emit('message:new', message); });
+  deliverIfConnected(message);
+  // العلامة اتسجلت بعد ما الرسالة اتجهزت، فالرد بياخد نسخة جديدة عشان
+  // المرسل يشوف علامتين من أول لحظة بدل ما يستنى تحديث.
+  const fresh = q.messageById.get(message.id);
+  const outMessage = fresh ? serializeMessage(fresh) : message;
   // في الخاص: الطرف اللي بعت بيستنى رد، واللي رد بيقفل التذكير اللي عليه.
   if (scope === 'dm' && check.dmUserId) {
     // اللي بعت بيستنى رد، واللي رد بيقفل التذكير اللي عليه هو.
     noteReply(req.user.id, check.dmUserId, message.id);
   }
-  res.json({ message });
+  res.json({ message: outMessage });
 });
+
+/* ---------------- علامات الوصول: «وصلت للجهاز» مش «الطرف التاني متصل» ---------------- */
+
+// بتتنادى لما جهاز المستلم يبقى موصول فعلًا (سوكِت جديد) أو لما رسالة تتبعت وهو موصول.
+// الـ presence لوحده مبيلمسش العلامة دي أبدًا.
+function deliverDmTo(userId) {
+  const now = new Date().toISOString();
+  let peers = [];
+  try {
+    peers = db.prepare("SELECT DISTINCT sender_id AS s FROM messages WHERE scope = 'dm' AND dm_user_id = ? AND delivered_at IS NULL AND deleted = 0").all(userId);
+  } catch (e) { return; }
+  peers.forEach(function (row) {
+    try {
+      const changed = q.markDeliveredDm.run(now, userId, row.s);
+      if (changed && changed.changes > 0) {
+        io.to('u:' + row.s).emit('message:delivered', { key: 'dm:' + userId, scope: 'dm', id: userId, by: userId, at: now });
+      }
+    } catch (e) {}
+  });
+}
+
+function deliverConvsTo(userId) {
+  const now = new Date().toISOString();
+  let convs = [];
+  try { convs = q.myConversations.all(userId); } catch (e) { return; }
+  convs.forEach(function (conv) {
+    try {
+      const changed = q.markDeliveredConv.run(now, conv.type, conv.id, userId);
+      if (changed && changed.changes > 0) {
+        io.to('c:' + conv.id).emit('message:delivered', { key: conv.type + ':' + conv.id, scope: conv.type, id: conv.id, by: userId, at: now });
+      }
+    } catch (e) {}
+  });
+}
+
+// رسالة لسه اتكتبت: لو المستلم موصول دلوقتي، تتحسب واصلة فورًا.
+function deliverIfConnected(message) {
+  if (!message) return;
+  try {
+    if (message.scope === 'dm') {
+      const room = io.sockets.adapter.rooms.get('u:' + message.dmUserId);
+      if (room && room.size > 0) deliverDmTo(message.dmUserId);
+      return;
+    }
+    if (message.scope === 'group' || message.scope === 'channel') {
+      const room = io.sockets.adapter.rooms.get('c:' + message.conversationId);
+      if (!room || room.size === 0) return;
+      const now = new Date().toISOString();
+      const seen = new Set();
+      room.forEach(function (sid) {
+        const sock = io.sockets.sockets.get(sid);
+        const uid = sock && sock.user && sock.user.id;
+        if (!uid || uid === message.from.id || seen.has(uid)) return;
+        seen.add(uid);
+        const changed = q.markDeliveredConv.run(now, message.scope, message.conversationId, uid);
+        if (changed && changed.changes > 0) {
+          io.to('u:' + message.from.id).emit('message:delivered', {
+            key: message.scope + ':' + message.conversationId,
+            scope: message.scope, id: message.conversationId, by: uid, at: now,
+          });
+        }
+      });
+    }
+  } catch (e) {}
+}
 
 /* ---------------- تفاصيل الشخصية: ستريك، وحشتك، كلمة اليوم، همسة ---------------- */
 
@@ -2735,11 +2820,11 @@ app.post('/api/read', requireUser, (req, res) => {
   try {
     if (key.indexOf('dm:') === 0) {
       const peer = Number(key.slice(3)) || 0;
-      if (peer) q.markReadDm.run(nowIso, nowIso, req.user.id, peer);
+      if (peer) q.markReadDm.run(nowIso, nowIso, req.user.id, peer, lastId > 0 ? lastId : Number.MAX_SAFE_INTEGER);
     } else if (key.indexOf('group:') === 0 || key.indexOf('channel:') === 0) {
       const convId = Number(key.split(':')[1]) || 0;
       const scope = key.split(':')[0];
-      if (convId) q.markReadConv.run(nowIso, nowIso, scope, convId, req.user.id);
+      if (convId) q.markReadConv.run(nowIso, nowIso, scope, convId, req.user.id, lastId > 0 ? lastId : Number.MAX_SAFE_INTEGER);
     }
   } catch (e) {}
   // Tell the other side of this chat that it has been read, so the sender's
@@ -2962,6 +3047,10 @@ io.on('connection', function (socket) {
   });
   q.myConversations.all(socket.user.id).forEach(function (conv) { socket.join('c:' + conv.id); });
 
+  // جهازه بقى موصول: كل اللي مستني وصول بيتعلم دلوقتي، والمرسل بياخد العلامتين
+  // من غير ما المستلم يفتح المحادثة.
+  try { deliverDmTo(socket.user.id); deliverConvsTo(socket.user.id); } catch (e) {}
+
   socket.on('message:send', function (payload, ack) {
     if (typeof ack !== 'function') ack = function () {};
     const scope = String((payload && payload.scope) || 'public');
@@ -2976,7 +3065,9 @@ io.on('connection', function (socket) {
     if (check.error) return ack({ error: check.error });
     const message = saveMessage(socket.user.id, scope, check, String((payload && payload.body) || '').trim(), image);
     roomsFor(message).forEach(function (room) { io.to(room).emit('message:new', message); });
-    ack({ message });
+    deliverIfConnected(message);
+    const freshRow = q.messageById.get(message.id);
+    ack({ message: freshRow ? serializeMessage(freshRow) : message });
   });
 
   // One presence field instead of four ad-hoc features. A client sets a state
