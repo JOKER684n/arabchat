@@ -134,6 +134,48 @@ db.exec(`CREATE TABLE IF NOT EXISTS nicknames (
 // How an account presents itself: a short title, an avatar frame, a name colour
 // and a badge. Nothing here is bought; the locked ones wait for a way to earn
 // them, and the server refuses them until then.
+// ---- الحساب الاجتماعي: نقاط، أصدقاء، متابعة، منشورات، مشاهدات القناة ----
+// كل الأرقام دي بتتحسب على السيرفر من حاجات هو شايفها، فالعميل المعدل ما يقدرش
+// يكتب لنفسه مستوى ولا نقاط.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS user_stats (
+    user_id INTEGER PRIMARY KEY REFERENCES users(id),
+    messages_sent INTEGER NOT NULL DEFAULT 0,
+    calls_started INTEGER NOT NULL DEFAULT 0,
+    active_days INTEGER NOT NULL DEFAULT 0,
+    last_active_day TEXT,
+    xp INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE TABLE IF NOT EXISTS friends (
+    a_id INTEGER NOT NULL REFERENCES users(id),
+    b_id INTEGER NOT NULL REFERENCES users(id),
+    status TEXT NOT NULL CHECK (status IN ('pending', 'accepted')),
+    requested_by INTEGER NOT NULL REFERENCES users(id),
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (a_id, b_id)
+  );
+  CREATE TABLE IF NOT EXISTS follows (
+    follower_id INTEGER NOT NULL REFERENCES users(id),
+    followee_id INTEGER NOT NULL REFERENCES users(id),
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (follower_id, followee_id)
+  );
+  CREATE TABLE IF NOT EXISTS posts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    body TEXT NOT NULL,
+    image TEXT,
+    created_at TEXT NOT NULL,
+    deleted INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE TABLE IF NOT EXISTS channel_views (
+    conversation_id INTEGER NOT NULL REFERENCES conversations(id),
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (conversation_id, user_id)
+  );
+`);
+
 db.exec(`CREATE TABLE IF NOT EXISTS decorations (
   user_id INTEGER PRIMARY KEY,
   title TEXT,
@@ -232,6 +274,31 @@ const q = {
   myNicknames: db.prepare('SELECT target_id, name FROM nicknames WHERE owner_id = ?'),
   setNickname: db.prepare('INSERT INTO nicknames (owner_id, target_id, name, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(owner_id, target_id) DO UPDATE SET name = excluded.name, updated_at = excluded.updated_at'),
   clearNickname: db.prepare('DELETE FROM nicknames WHERE owner_id = ? AND target_id = ?'),
+  getStats: db.prepare('SELECT * FROM user_stats WHERE user_id = ?'),
+  initStats: db.prepare('INSERT OR IGNORE INTO user_stats (user_id) VALUES (?)'),
+  addXp: db.prepare('UPDATE user_stats SET xp = xp + ? WHERE user_id = ?'),
+  bumpMessages: db.prepare('UPDATE user_stats SET messages_sent = messages_sent + 1 WHERE user_id = ?'),
+  bumpCalls: db.prepare('UPDATE user_stats SET calls_started = calls_started + 1 WHERE user_id = ?'),
+  bumpActiveDays: db.prepare('UPDATE user_stats SET active_days = active_days + 1 WHERE user_id = ?'),
+  setActiveDay: db.prepare('UPDATE user_stats SET last_active_day = ? WHERE user_id = ?'),
+  friendRows: db.prepare("SELECT a_id, b_id, status, requested_by FROM friends WHERE a_id = ? OR b_id = ?"),
+  friendOne: db.prepare('SELECT a_id, b_id, status, requested_by FROM friends WHERE a_id = ? AND b_id = ?'),
+  addFriend: db.prepare("INSERT INTO friends (a_id, b_id, status, requested_by, created_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(a_id, b_id) DO UPDATE SET status = excluded.status"),
+  acceptFriend: db.prepare("UPDATE friends SET status = 'accepted' WHERE a_id = ? AND b_id = ?"),
+  dropFriend: db.prepare('DELETE FROM friends WHERE a_id = ? AND b_id = ?'),
+  addFollow: db.prepare('INSERT OR IGNORE INTO follows (follower_id, followee_id, created_at) VALUES (?, ?, ?)'),
+  dropFollow: db.prepare('DELETE FROM follows WHERE follower_id = ? AND followee_id = ?'),
+  countFollowers: db.prepare('SELECT COUNT(*) AS n FROM follows WHERE followee_id = ?'),
+  countFollowing: db.prepare('SELECT COUNT(*) AS n FROM follows WHERE follower_id = ?'),
+  isFollowing: db.prepare('SELECT 1 AS ok FROM follows WHERE follower_id = ? AND followee_id = ?'),
+  countPosts: db.prepare('SELECT COUNT(*) AS n FROM posts WHERE user_id = ? AND deleted = 0'),
+  insertPost: db.prepare('INSERT INTO posts (user_id, body, image, created_at) VALUES (?, ?, ?, ?)'),
+  postById: db.prepare('SELECT * FROM posts WHERE id = ?'),
+  postsByUser: db.prepare('SELECT * FROM posts WHERE user_id = ? AND deleted = 0 ORDER BY id DESC LIMIT ?'),
+  feedFor: db.prepare(`SELECT p.* FROM posts p WHERE p.deleted = 0 AND (p.user_id = ? OR p.user_id IN (SELECT followee_id FROM follows WHERE follower_id = ?)) ORDER BY p.id DESC LIMIT ?`),
+  softDeletePost: db.prepare('UPDATE posts SET deleted = 1 WHERE id = ?'),
+  addChannelView: db.prepare('INSERT OR IGNORE INTO channel_views (conversation_id, user_id, created_at) VALUES (?, ?, ?)'),
+  countChannelViews: db.prepare('SELECT COUNT(*) AS n FROM channel_views WHERE conversation_id = ?'),
   idHold: db.prepare('SELECT user_id, until FROM id_holds WHERE username_lower = ?'),
   setIdHold: db.prepare('INSERT INTO id_holds (username_lower, user_id, until) VALUES (?, ?, ?) ON CONFLICT(username_lower) DO UPDATE SET user_id = excluded.user_id, until = excluded.until'),
   dropIdHold: db.prepare('DELETE FROM id_holds WHERE username_lower = ?'),
@@ -371,10 +438,17 @@ function currentUser(req) {
 }
 
 const seenTouch = new Map();
+// One active-day touch per account per day, kept in memory so the guard costs nothing.
+const touchedDay = new Map();
 function requireUser(req, res, next) {
   const user = currentUser(req);
   if (!user) return res.status(401).json({ error: 'لازم تسجل الدخول الأول' });
   req.user = user;
+  const today = new Date().toISOString().slice(0, 10);
+  if (touchedDay.get(user.id) !== today) {
+    touchedDay.set(user.id, today);
+    touchActiveDay(user.id);
+  }
   const nowMs = Date.now();
   const prev = seenTouch.get(user.id) || 0;
   if (nowMs - prev > 60000) {
@@ -410,6 +484,67 @@ function decorationFor(userId) {
     nameColor: row ? row.name_color : 'default',
     badge: row ? row.badge : 'none'
   };
+}
+
+/* ---------------- النقاط والمستويات ----------------
+   القاعدة بسيطة ومكتوبة هنا في مكان واحد:
+   +1 لكل رسالة تتبعت، +5 لكل مكالمة تبدأ، +20 لأول نشاط في اليوم.
+   المستوى = floor(sqrt(xp / 50)) + 1، والشريط بيقيس المسافة للمستوى اللي بعده.
+   كل الحساب على السيرفر من عدادات هو شايفها، فالعميل ما يقدرش يكتب لنفسه رقم. */
+const XP_MESSAGE = 1;
+const XP_CALL = 5;
+const XP_DAY = 20;
+
+function levelForXp(xp) {
+  return Math.floor(Math.sqrt(Math.max(0, xp) / 50)) + 1;
+}
+function xpForLevel(level) {
+  const n = Math.max(1, level) - 1;
+  return 50 * n * n;
+}
+function statsRow(userId) {
+  try {
+    const row = q.getStats.get(userId);
+    if (row) return row;
+    q.initStats.run(userId);
+    return q.getStats.get(userId) || { user_id: userId, messages_sent: 0, calls_started: 0, active_days: 0, last_active_day: null, xp: 0 };
+  } catch (e) {
+    return { user_id: userId, messages_sent: 0, calls_started: 0, active_days: 0, last_active_day: null, xp: 0 };
+  }
+}
+function addXp(userId, amount) {
+  try { q.addXp.run(amount, userId); } catch (e) {}
+}
+// One touch per user per day: the first request of the day counts as active.
+function touchActiveDay(userId) {
+  try {
+    const day = new Date().toISOString().slice(0, 10);
+    const row = statsRow(userId);
+    if (row.last_active_day === day) return;
+    q.setActiveDay.run(day, userId);
+    q.bumpActiveDays.run(userId);
+    addXp(userId, XP_DAY);
+  } catch (e) {}
+}
+function statsView(userId) {
+  const row = statsRow(userId);
+  const xp = row.xp || 0;
+  const level = levelForXp(xp);
+  const base = xpForLevel(level);
+  const next = xpForLevel(level + 1);
+  return {
+    xp: xp,
+    level: level,
+    levelXp: xp - base,
+    nextXp: next - base,
+    messagesSent: row.messages_sent || 0,
+    callsStarted: row.calls_started || 0,
+    activeDays: row.active_days || 0,
+  };
+}
+function withStats(user) {
+  if (!user) return user;
+  return Object.assign({}, user, { stats: statsView(user.id) });
 }
 
 function withDecor(user) {
@@ -551,7 +686,7 @@ app.get('/api/health', (req, res) => {
   });
 });
 
-app.get('/api/me', requireUser, (req, res) => res.json({ user: withDecor(req.user) }));
+app.get('/api/me', requireUser, (req, res) => res.json({ user: withStats(withDecor(req.user)) }));
 
 // Explains "the call never rang": my own socket count, live sockets per user,
 // and the last call attempts with how many sockets the callee had.
@@ -665,6 +800,149 @@ app.get('/api/users', requireUser, (req, res) => {
   return res.json({ users: [] });
 });
 
+/* ---------------- أصدقاء، متابعة، منشورات ---------------- */
+function pairIds(a, b) {
+  return a < b ? [a, b] : [b, a];
+}
+function friendState(viewerId, otherId) {
+  if (viewerId === otherId) return 'self';
+  const [a, b] = pairIds(viewerId, otherId);
+  const row = q.friendOne.get(a, b);
+  if (!row) return 'none';
+  if (row.status === 'accepted') return 'friends';
+  return row.requested_by === viewerId ? 'requested' : 'incoming';
+}
+function socialCounts(userId) {
+  return {
+    friends: q.friendRows.all(userId, userId).filter(function (r) { return r.status === 'accepted'; }).length,
+    followers: q.countFollowers.get(userId).n,
+    following: q.countFollowing.get(userId).n,
+    posts: q.countPosts.get(userId).n,
+  };
+}
+function postView(row, viewerId) {
+  const author = q.userById.get(row.user_id);
+  return {
+    id: row.id,
+    body: row.body,
+    image: row.image || null,
+    createdAt: row.created_at,
+    mine: row.user_id === viewerId,
+    author: author ? withDecor({ id: author.id, username: author.username, avatar: author.avatar || null, verified: !!author.verified }) : null,
+  };
+}
+
+// Everything one profile screen needs, in one answer.
+app.get('/api/users/:id/profile', requireUser, (req, res) => {
+  const id = Number(req.params.id) || 0;
+  const user = q.userById.get(id);
+  if (!user) return res.status(404).json({ error: 'المستخدم مش موجود' });
+  res.json({
+    user: withDecor({ id: user.id, username: user.username, avatar: user.avatar || null, verified: !!user.verified, last_seen: user.last_seen || null, created_at: user.created_at || null }),
+    stats: statsView(id),
+    counts: socialCounts(id),
+    friendState: friendState(req.user.id, id),
+    following: !!q.isFollowing.get(req.user.id, id),
+  });
+});
+
+app.get('/api/friends', requireUser, (req, res) => {
+  const me = req.user.id;
+  const rows = q.friendRows.all(me, me);
+  const friends = [];
+  const incoming = [];
+  const outgoing = [];
+  rows.forEach(function (r) {
+    const otherId = r.a_id === me ? r.b_id : r.a_id;
+    const other = q.userById.get(otherId);
+    if (!other) return;
+    const view = withDecor({ id: other.id, username: other.username, avatar: other.avatar || null, verified: !!other.verified });
+    if (r.status === 'accepted') friends.push(view);
+    else if (r.requested_by === me) outgoing.push(view);
+    else incoming.push(view);
+  });
+  res.json({ friends: friends, incoming: incoming, outgoing: outgoing });
+});
+
+app.post('/api/friends/:id', requireUser, (req, res) => {
+  const otherId = Number(req.params.id) || 0;
+  if (otherId === req.user.id) return res.status(400).json({ error: 'ده حسابك' });
+  const other = q.userById.get(otherId);
+  if (!other) return res.status(404).json({ error: 'المستخدم مش موجود' });
+  const state = friendState(req.user.id, otherId);
+  if (state === 'friends') return res.json({ friendState: 'friends' });
+  if (state === 'requested') return res.json({ friendState: 'requested' });
+  if (state === 'incoming') {
+    // They asked first: accepting is the same tap.
+    const [a, b] = pairIds(req.user.id, otherId);
+    q.acceptFriend.run(a, b);
+    return res.json({ friendState: 'friends' });
+  }
+  const [a, b] = pairIds(req.user.id, otherId);
+  q.addFriend.run(a, b, 'pending', req.user.id, new Date().toISOString());
+  res.json({ friendState: 'requested' });
+});
+
+app.delete('/api/friends/:id', requireUser, (req, res) => {
+  const otherId = Number(req.params.id) || 0;
+  const [a, b] = pairIds(req.user.id, otherId);
+  q.dropFriend.run(a, b);
+  res.json({ friendState: 'none' });
+});
+
+app.post('/api/follow/:id', requireUser, (req, res) => {
+  const otherId = Number(req.params.id) || 0;
+  if (otherId === req.user.id) return res.status(400).json({ error: 'مش هتتابع نفسك' });
+  if (!q.userById.get(otherId)) return res.status(404).json({ error: 'المستخدم مش موجود' });
+  q.addFollow.run(req.user.id, otherId, new Date().toISOString());
+  res.json({ following: true, counts: socialCounts(otherId) });
+});
+
+app.delete('/api/follow/:id', requireUser, (req, res) => {
+  const otherId = Number(req.params.id) || 0;
+  q.dropFollow.run(req.user.id, otherId);
+  res.json({ following: false, counts: socialCounts(otherId) });
+});
+
+app.post('/api/posts', requireUser, (req, res) => {
+  const body = cleanText(req.body && req.body.body, 1000);
+  let image = null;
+  if (req.body && req.body.image) {
+    image = saveImageDataUrl(req.body.image);
+    if (!image) return res.status(400).json({ error: 'الصورة غير مدعومة أو كبيرة (الحد 4 ميجا)' });
+  }
+  if (!body && !image) return res.status(400).json({ error: 'اكتب حاجة أو حط صورة' });
+  const info = q.insertPost.run(req.user.id, body, image, new Date().toISOString());
+  const row = q.postById.get(Number(info.lastInsertRowid));
+  addXp(req.user.id, 2);
+  res.json({ post: postView(row, req.user.id), counts: socialCounts(req.user.id) });
+});
+
+app.get('/api/posts', requireUser, (req, res) => {
+  const userId = Number((req.query && req.query.user) || 0) || 0;
+  const limit = Math.min(50, Math.max(1, Number((req.query && req.query.limit) || 20) || 20));
+  const rows = userId > 0 ? q.postsByUser.all(userId, limit) : q.feedFor.all(req.user.id, req.user.id, limit);
+  res.json({ posts: rows.map(function (r) { return postView(r, req.user.id); }) });
+});
+
+app.delete('/api/posts/:id', requireUser, (req, res) => {
+  const id = Number(req.params.id) || 0;
+  const row = q.postById.get(id);
+  if (!row) return res.status(404).json({ error: 'المنشور مش موجود' });
+  if (row.user_id !== req.user.id) return res.status(403).json({ error: 'ده مش منشورك' });
+  q.softDeletePost.run(id);
+  res.json({ deleted: true, counts: socialCounts(req.user.id) });
+});
+
+// A channel view is counted once per account, so the number means people.
+app.post('/api/channels/:id/view', requireUser, (req, res) => {
+  const id = Number(req.params.id) || 0;
+  const conv = q.conversationById.get(id);
+  if (!conv || conv.type !== 'channel') return res.status(404).json({ error: 'القناة مش موجودة' });
+  q.addChannelView.run(id, req.user.id, new Date().toISOString());
+  res.json({ views: q.countChannelViews.get(id).n });
+});
+
 /* ---------------- المحادثات ---------------- */
 function conversationView(row) {
   const members = q.conversationMembers.all(row.id);
@@ -676,6 +954,8 @@ function conversationView(row) {
     avatar: row.avatar || null,
     username: row.username || null,
     inviteToken: row.invite_token || null,
+    // A channel counts views once per account; a group has no such number.
+    views: row.type === 'channel' ? (q.countChannelViews.get(row.id) || { n: 0 }).n : null,
     // Resolved here, not from the PUBLIC_BASE const: that one is declared further
     // down the file, and a startup call would hit it before it exists.
     inviteUrl: row.invite_token
@@ -850,6 +1130,10 @@ function saveMessage(userId, scope, target, body, image, replyTo, audio) {
   } else {
     info = q.insertMessage.run(scope, target.conversationId || null, target.dmUserId || null, userId, body, image || null, now);
   }
+  try {
+    q.bumpMessages.run(userId);
+    addXp(userId, XP_MESSAGE);
+  } catch (e) {}
   return serializeMessage(q.messageById.get(Number(info.lastInsertRowid)));
 }
 
@@ -1633,6 +1917,10 @@ io.on('connection', function (socket) {
   });
 
   socket.on('call:invite', function (payload, ack) {
+    try {
+      q.bumpCalls.run(socket.user.id);
+      addXp(socket.user.id, XP_CALL);
+    } catch (e) {}
     try {
       const targetId = Number((payload || {}).to) || 0;
       const refused = targetId ? callReachError(socket.data.userId || 0, targetId) : null;
