@@ -19,9 +19,9 @@
     "maxAccounts": 3
   },
   "appVersion": {
-    "versionCode": 110,
-    "versionName": "3.0.97",
+    "versionCode": 111,
+    "versionName": "3.0.98",
     "url": "https://arab-chat.song-dev.my.id/arabchat-latest.apk",
-    "notes": "بطاقة مشاركة الحساب: صورة بالاسم والمعرّف و QR، مع حفظ ومشاركة من البروفايل"
+    "notes": "شكل شاشة المحادثة الجديد: هيدر عائم، فقاعات مدوّرة والوقت جوّاها، فاصل تاريخ كبسولة، وشريط كتابة مدوّر"
   }
 }
