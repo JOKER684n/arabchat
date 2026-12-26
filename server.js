@@ -90,6 +90,26 @@ if (messageColumns.indexOf('image') === -1) db.exec('ALTER TABLE messages ADD CO
 if (messageColumns.indexOf('reply_to') === -1) db.exec('ALTER TABLE messages ADD COLUMN reply_to INTEGER');
 if (messageColumns.indexOf('deleted') === -1) db.exec('ALTER TABLE messages ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0');
 const userColumns = db.prepare('PRAGMA table_info(users)').all().map(function (c) { return c.name; });
+// هوية رقمية ثابتة لكل حساب (رقم عرب شات)، منفصلة عن المعرّف المكتوب.
+if (userColumns.indexOf('arabchat_id') === -1) {
+  db.exec('ALTER TABLE users ADD COLUMN arabchat_id TEXT');
+}
+db.exec('UPDATE users SET arabchat_id = CAST(100000000 + id AS TEXT) WHERE arabchat_id IS NULL OR arabchat_id = \'\'');
+db.exec('CREATE UNIQUE INDEX IF NOT EXISTS users_arabchat_id ON users(arabchat_id)');
+try {
+  db.exec("INSERT INTO user_events (user_id, kind, value, at) SELECT id, 'joined', '1', created_at FROM users WHERE id NOT IN (SELECT user_id FROM user_events WHERE kind = 'joined')");
+} catch (e) {}
+// الحالة المزاجية ورسالة الترحيب: نص حر قصير بيتغير من التطبيق.
+// التوثيق بالنجوم: تاريخ انتهاء بيتحسب عليه الشعار، فبينتهي لوحده.
+if (userColumns.indexOf('verified_until') === -1) {
+  db.exec('ALTER TABLE users ADD COLUMN verified_until TEXT');
+}
+if (userColumns.indexOf('mood') === -1) {
+  db.exec('ALTER TABLE users ADD COLUMN mood TEXT');
+}
+if (userColumns.indexOf('welcome') === -1) {
+  db.exec('ALTER TABLE users ADD COLUMN welcome TEXT');
+}
 if (userColumns.indexOf('avatar') === -1) db.exec('ALTER TABLE users ADD COLUMN avatar TEXT');
 const conversationColumns = db.prepare('PRAGMA table_info(conversations)').all().map(function (c) { return c.name; });
 if (conversationColumns.indexOf('avatar') === -1) db.exec('ALTER TABLE conversations ADD COLUMN avatar TEXT');
@@ -217,6 +237,50 @@ db.exec(`
     paid_at TEXT
   );
   CREATE UNIQUE INDEX IF NOT EXISTS star_orders_reference ON star_orders(reference);
+  -- أحداث الحساب: الانضمام، طلوع المستوى، وأول مرة في كل حاجة. دي مادة
+  -- الملف الشخصي الزمني، وبتتكتب مرة واحدة لكل نوع.
+  CREATE TABLE IF NOT EXISTS user_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    kind TEXT NOT NULL,
+    value TEXT,
+    at TEXT NOT NULL
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS user_events_once ON user_events(user_id, kind, value);
+  -- رسايل مجدولة: بتتبعت من السيرفر في وقتها حتى لو التليفون مقفول.
+  CREATE TABLE IF NOT EXISTS scheduled_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    scope TEXT NOT NULL,
+    conv_id INTEGER,
+    dm_user_id INTEGER,
+    body TEXT NOT NULL,
+    send_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at TEXT NOT NULL,
+    message_id INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS scheduled_due ON scheduled_messages(status, send_at);
+  -- تذكير بالرد: واحد لكل محادثة مش متجاوب عليها، وبيت cleared أول ما يجي رد.
+  CREATE TABLE IF NOT EXISTS reply_reminders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    peer_id INTEGER NOT NULL REFERENCES users(id),
+    message_id INTEGER NOT NULL,
+    due_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at TEXT NOT NULL
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS reply_reminders_pending ON reply_reminders(user_id, peer_id) WHERE status = 'pending';
+  -- ملاحظات خاصة: لصاحب الحساب بس، وعمرها ما بتدخل رسالة ولا payload.
+  CREATE TABLE IF NOT EXISTS chat_notes (
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    scope TEXT NOT NULL,
+    target_id INTEGER NOT NULL,
+    body TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, scope, target_id)
+  );
   -- إعدادات بتتغير من السيرفر: الأسعار والباقات وإصدار التطبيق.
   CREATE TABLE IF NOT EXISTS app_config (
     key TEXT PRIMARY KEY,
@@ -268,7 +332,26 @@ db.exec(`
 const q = {
   insertUser: db.prepare('INSERT INTO users (username, username_lower, password_hash, created_at, display_name) VALUES (?, ?, ?, ?, ?)'),
   userByName: db.prepare('SELECT * FROM users WHERE username_lower = ?'),
-  userById: db.prepare('SELECT id, username, display_name, avatar, verified, last_seen, msg_from FROM users WHERE id = ?'),
+  userById: db.prepare('SELECT id, username, display_name, arabchat_id, mood, welcome, avatar, verified, verified_until, last_seen, msg_from, created_at FROM users WHERE id = ?'),
+  userByHandle: db.prepare('SELECT id, username, display_name, arabchat_id, mood, welcome, avatar, verified, created_at FROM users WHERE username_lower = ?'),
+  setArabchatId: db.prepare('UPDATE users SET arabchat_id = ? WHERE id = ? AND (arabchat_id IS NULL OR arabchat_id = \'\')'),
+  setMood: db.prepare('UPDATE users SET mood = ? WHERE id = ?'),
+  setVerifiedUntil: db.prepare('UPDATE users SET verified_until = ? WHERE id = ?'),
+  setWelcome: db.prepare('UPDATE users SET welcome = ? WHERE id = ?'),
+  schedAdd: db.prepare('INSERT INTO scheduled_messages (user_id, scope, conv_id, dm_user_id, body, send_at, status, created_at) VALUES (?, ?, ?, ?, ?, ?, \'pending\', ?)'),
+  schedMine: db.prepare("SELECT * FROM scheduled_messages WHERE user_id = ? AND status = 'pending' ORDER BY send_at ASC"),
+  schedById: db.prepare('SELECT * FROM scheduled_messages WHERE id = ?'),
+  schedDue: db.prepare("SELECT * FROM scheduled_messages WHERE status = 'pending' AND send_at <= ? ORDER BY send_at ASC LIMIT 20"),
+  schedDone: db.prepare('UPDATE scheduled_messages SET status = ?, message_id = ? WHERE id = ?'),
+  reminderAdd: db.prepare('INSERT INTO reply_reminders (user_id, peer_id, message_id, due_at, status, created_at) VALUES (?, ?, ?, ?, \'pending\', ?) ON CONFLICT(user_id, peer_id) WHERE status = \'pending\' DO NOTHING'),
+  reminderClear: db.prepare("UPDATE reply_reminders SET status = 'cleared' WHERE user_id = ? AND peer_id = ? AND status = 'pending'"),
+  reminderDue: db.prepare("SELECT * FROM reply_reminders WHERE status = 'pending' AND due_at <= ? LIMIT 20"),
+  reminderSent: db.prepare("UPDATE reply_reminders SET status = 'sent' WHERE id = ?"),
+  noteGet: db.prepare('SELECT body, updated_at FROM chat_notes WHERE user_id = ? AND scope = ? AND target_id = ?'),
+  noteSet: db.prepare('INSERT INTO chat_notes (user_id, scope, target_id, body, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(user_id, scope, target_id) DO UPDATE SET body = excluded.body, updated_at = excluded.updated_at'),
+  noteDel: db.prepare('DELETE FROM chat_notes WHERE user_id = ? AND scope = ? AND target_id = ?'),
+  eventAdd: db.prepare('INSERT INTO user_events (user_id, kind, value, at) VALUES (?, ?, ?, ?) ON CONFLICT(user_id, kind, value) DO NOTHING'),
+  eventsFor: db.prepare('SELECT kind, value, at FROM user_events WHERE user_id = ? ORDER BY at DESC, id DESC LIMIT ?'),
   userByEmail: db.prepare('SELECT id, username, avatar, verified, last_seen, msg_from FROM users WHERE email = ?'),
   setUserEmail: db.prepare('UPDATE users SET email = ? WHERE id = ?'),
   listUsers: db.prepare('SELECT id, username, avatar, verified, last_seen FROM users WHERE id != ? ORDER BY username_lower'),
@@ -634,6 +717,7 @@ function addXp(userId, amount) {
     const after = levelForXp(statsRow(userId).xp || 0);
     if (after > before) {
       grantStars(userId, STARS_PER_LEVEL * (after - before), 'level_up', null, 'level ' + after);
+      addUserEvent(userId, 'level_up', String(after));
     }
   } catch (e) {}
 }
@@ -645,6 +729,7 @@ function touchActiveDay(userId) {
     if (row.last_active_day === day) return;
     q.setActiveDay.run(day, userId);
     q.bumpActiveDays.run(userId);
+    addUserEvent(userId, 'first_day', '1');
     addXp(userId, XP_DAY);
     grantStars(userId, STARS_PER_DAY, 'active_day', null, day);
   } catch (e) {}
@@ -670,12 +755,32 @@ function withStats(user) {
   return Object.assign({}, user, { stats: statsView(user.id) });
 }
 
+// أحداث الحساب: بتتكتب مرة واحدة لكل نوع، وهي مادة الملف الزمني.
+function addUserEvent(userId, kind, value) {
+  try { q.eventAdd.run(userId, kind, value == null ? null : String(value), new Date().toISOString()); } catch (e) {}
+}
+
+// رابط الحساب: نفس المسار اللي السيرفر بيخدمه فعلاً (مش نطاق مش مملوك).
+function publicProfileLink(handle) {
+  const host = (process.env.PUBLIC_BASE_URL || 'https://arab-chat.song-dev.my.id').replace(/\/$/, '');
+  return host + '/u/' + encodeURIComponent(String(handle || ''));
+}
+
 function withDecor(user) {
   if (!user) return user;
   return Object.assign({}, user, {
     decoration: decorationFor(user.id),
+    // الشعار بيتحسب من تاريخ الانتهاء: بينتهي لوحده، والعميل ما بيحددهوش.
+    verified: !!(user.verified || (user.verified_until && Date.parse(user.verified_until) > Date.now())),
+    verified_until: user.verified_until || null,
     // Falls back to the username, so an older row can never render nameless.
     display_name: (user.display_name && String(user.display_name).trim()) || user.username,
+    // رقم عرب شات: هوية ثابتة، مش بتتغير لو المعرّف اتغير.
+    arabchat_id: user.arabchat_id || null,
+    mood: user.mood || null,
+    welcome: user.welcome || null,
+    // رابط الحساب بيتحسب من المعرّف الحالي، فتغيير المعرّف بيغيّر الرابط.
+    link: publicProfileLink(user.username),
   });
 }
 
@@ -730,7 +835,7 @@ function serializeMessage(row) {
     body: row.body,
     image: row.image || null,
     created_at: row.created_at,
-    from: sender ? withDecor({ id: sender.id, username: sender.username, display_name: sender.display_name || sender.username, avatar: sender.avatar || null, verified: !!sender.verified, last_seen: sender.last_seen || null }) : { id: row.sender_id, username: '؟' },
+    from: sender ? withDecor({ id: sender.id, username: sender.username, display_name: sender.display_name || sender.username, avatar: sender.avatar || null, verified: !!sender.verified, verified_until: sender.verified_until || null, last_seen: sender.last_seen || null }) : { id: row.sender_id, username: '؟' },
     audio: row.audio || null,
     deliveredAt: row.delivered_at || null,
     readAt: row.read_at || null,
@@ -760,6 +865,8 @@ app.post('/api/register', (req, res) => {
     return res.status(409).json({ error: 'الاسم ده محجوز، جرب اسم تاني' });
   }
   const id = Number(info.lastInsertRowid);
+  q.setArabchatId.run(String(100000000 + id), id);
+  addUserEvent(id, 'joined', '1');
   res.setHeader('Set-Cookie', cookieForSession(makeSession(id), isSecure(req)));
   res.json({ user: { id: id, username: username, display_name: displayName || username } });
 });
@@ -956,7 +1063,7 @@ function postView(row, viewerId) {
     image: row.image || null,
     createdAt: row.created_at,
     mine: row.user_id === viewerId,
-    author: author ? withDecor({ id: author.id, username: author.username, avatar: author.avatar || null, verified: !!author.verified }) : null,
+    author: author ? withDecor({ id: author.id, username: author.username, avatar: author.avatar || null, verified: !!author.verified, verified_until: author.verified_until || null }) : null,
   };
 }
 
@@ -966,12 +1073,45 @@ app.get('/api/users/:id/profile', requireUser, (req, res) => {
   const user = q.userById.get(id);
   if (!user) return res.status(404).json({ error: 'المستخدم مش موجود' });
   res.json({
-    user: withDecor({ id: user.id, username: user.username, avatar: user.avatar || null, verified: !!user.verified, last_seen: user.last_seen || null, created_at: user.created_at || null }),
+    user: withDecor({ id: user.id, username: user.username, display_name: user.display_name, arabchat_id: user.arabchat_id, mood: user.mood, welcome: user.welcome, avatar: user.avatar || null, verified: !!user.verified, verified_until: user.verified_until || null, last_seen: user.last_seen || null, created_at: user.created_at || null }),
     stats: statsView(id),
     counts: socialCounts(id),
     friendState: friendState(req.user.id, id),
     following: !!q.isFollowing.get(req.user.id, id),
   });
+});
+
+const MOODS = ['happy', 'busy', 'open', 'dnd'];
+
+// الحالة المزاجية: واحدة من قايمة ثابتة، أو فاضي يمسحها.
+app.patch('/api/me/mood', requireUser, (req, res) => {
+  const raw = req.body ? req.body.mood : null;
+  const mood = raw == null || raw === '' ? null : String(raw);
+  if (mood !== null && MOODS.indexOf(mood) === -1) return res.status(400).json({ error: 'الحالة مش معروفة' });
+  q.setMood.run(mood, req.user.id);
+  const user = q.userById.get(req.user.id);
+  res.json({ user: withDecor(user) });
+});
+
+// رسالة الترحيب: نص قصير بيظهر لزوار الملف.
+app.patch('/api/me/welcome', requireUser, (req, res) => {
+  const raw = req.body ? req.body.welcome : null;
+  const text = raw == null ? '' : String(raw).trim();
+  if (text.length > 160) return res.status(400).json({ error: 'الرسالة طويلة — ١٦٠ حرف بالكتير' });
+  q.setWelcome.run(text || null, req.user.id);
+  const user = q.userById.get(req.user.id);
+  res.json({ user: withDecor(user) });
+});
+
+// الملف الزمني: من أحداث حقيقية مسجلة، مش تزيين.
+app.get('/api/users/:id/timeline', requireUser, (req, res) => {
+  const id = Number(req.params.id) || 0;
+  const user = q.userById.get(id);
+  if (!user) return res.status(404).json({ error: 'المستخدم مش موجود' });
+  const rows = q.eventsFor.all(id, 40).map(function (r) {
+    return { kind: r.kind, value: r.value || null, at: r.at };
+  });
+  res.json({ items: rows, joinedAt: user.created_at || null, link: publicProfileLink(user.username), arabchatId: user.arabchat_id || null });
 });
 
 app.get('/api/friends', requireUser, (req, res) => {
@@ -984,7 +1124,7 @@ app.get('/api/friends', requireUser, (req, res) => {
     const otherId = r.a_id === me ? r.b_id : r.a_id;
     const other = q.userById.get(otherId);
     if (!other) return;
-    const view = withDecor({ id: other.id, username: other.username, avatar: other.avatar || null, verified: !!other.verified });
+    const view = withDecor({ id: other.id, username: other.username, avatar: other.avatar || null, verified: !!other.verified, verified_until: other.verified_until || null });
     if (r.status === 'accepted') friends.push(view);
     else if (r.requested_by === me) outgoing.push(view);
     else incoming.push(view);
@@ -1154,9 +1294,9 @@ const STARS_BUY_FLAG = process.env.STARS_BUY_ENABLED === '1';
 // الأسعار الافتراضية بس — القيمة الحقيقية بتتقري من إعدادات السيرفر
 // (جدول app_config أو STAR_PACKS_JSON)، فتغيير السعر مش محتاج بناء تطبيق.
 const DEFAULT_STAR_PACKS = [
-  { id: 'small', stars: 50, amount: 20 },
-  { id: 'medium', stars: 150, amount: 50 },
-  { id: 'large', stars: 500, amount: 150 },
+  { id: 'small', stars: 50, amount: 12 },
+  { id: 'medium', stars: 100, amount: 23 },
+  { id: 'large', stars: 500, amount: 100 },
 ];
 function configGet(key) {
   try {
@@ -1377,6 +1517,93 @@ app.post('/api/admin/config', (req, res) => {
   res.json({ ok: true, starPacks: starPacks(), appVersion: appVersionInfo() });
 });
 
+// التوثيق بالنجوم: المدد وأسعارها بالنجوم. السعر بالجنيه بيتحسب من أسعار
+// الباقات اللي في الإعدادات، مش ثابت في التطبيق.
+// المدد وسعرها بالنجوم، والجنيه اللي بيتعرض جنبها. الجنيه هنا رقم صريح
+// قرره صاحب المشروع (23 / 75 / 200) وبيتغير من الإعدادات، مش محسوب.
+const DEFAULT_VERIFY_PLANS = [
+  { id: 'week', days: 7, stars: 100, priceEgp: 23 },
+  { id: 'month', days: 30, stars: 350, priceEgp: 75 },
+  { id: 'quarter', days: 90, stars: 1000, priceEgp: 200 },
+];
+function verifyPlans() {
+  const raw = configGet('verify_plans') || process.env.VERIFY_PLANS_JSON || '';
+  if (raw) {
+    try {
+      const list = JSON.parse(raw);
+      const clean = (Array.isArray(list) ? list : []).map(function (p) {
+        return {
+          id: String((p && p.id) || ''),
+          days: Math.round(Number(p && p.days) || 0),
+          stars: Math.round(Number(p && p.stars) || 0),
+          priceEgp: Math.round(Number(p && p.priceEgp) || 0),
+        };
+      }).filter(function (p) { return p.id && p.days > 0 && p.stars > 0; });
+      if (clean.length) return clean;
+    } catch (e) {}
+  }
+  return DEFAULT_VERIFY_PLANS;
+}
+// أرخص طريقة تجيب عدد النجوم ده من الباقات المتاحة (بأي تركيبة)، فالسعر
+// بالجنيه بيتبع أسعار الباقات لوحدها.
+function starsToEgp(stars, packs) {
+  const n = Math.max(0, Math.round(Number(stars) || 0));
+  if (!n) return 0;
+  const list = (packs && packs.length ? packs : starPacks()).filter(function (p) { return p.stars > 0 && p.amount > 0; });
+  if (!list.length) return 0;
+  const maxPack = list.reduce(function (m, p) { return Math.max(m, p.stars); }, 0);
+  const target = n + maxPack;
+  const best = new Array(target + 1).fill(Infinity);
+  best[0] = 0;
+  for (let i = 1; i <= target; i++) {
+    for (const p of list) {
+      const from = i - p.stars;
+      if (from >= 0 && best[from] + p.amount < best[i]) best[i] = best[from] + p.amount;
+    }
+  }
+  let out = Infinity;
+  for (let i = n; i <= target; i++) out = Math.min(out, best[i]);
+  return Number.isFinite(out) ? out : 0;
+}
+function verificationView(userId) {
+  const user = q.userById.get(userId);
+  const until = user && user.verified_until ? user.verified_until : null;
+  const active = !!(until && Date.parse(until) > Date.now());
+  const packs = starPacks();
+  return {
+    plans: verifyPlans().map(function (p) {
+      // لو الإعدادات مدّت سعر صريح بنستخدمه زي ما هو، وإلا بنحسبه من الباقات.
+      return { id: p.id, days: p.days, stars: p.stars, priceEgp: p.priceEgp || starsToEgp(p.stars, packs) };
+    }),
+    verified: !!(user && (user.verified || active)),
+    purchased: active,
+    until: active ? until : null,
+  };
+}
+// التوثيق بيتوهب بالنجوم بس: الخصم والتمديد في معاملة واحدة، والتمديد من
+// تاريخ الانتهاء الحالي لو لسه شغال، فمفيش تراكم على الفاضي.
+app.get('/api/verification', requireUser, (req, res) => {
+  res.json(verificationView(req.user.id));
+});
+
+app.post('/api/verification/buy', requireUser, (req, res) => {
+  const planId = String((req.body && req.body.plan) || '');
+  const plan = verifyPlans().find(function (p) { return p.id === planId; });
+  if (!plan) return res.status(404).json({ error: 'الباقة مش موجودة' });
+  const balance = starBalance(req.user.id);
+  if (balance < plan.stars) {
+    return res.status(400).json({ error: 'محتاج ' + plan.stars + ' نجمة — عندك ' + balance });
+  }
+  const user = q.userById.get(req.user.id);
+  const current = user && user.verified_until ? Date.parse(user.verified_until) : 0;
+  const base = Math.max(Date.now(), Number.isFinite(current) ? current : 0);
+  const until = new Date(base + plan.days * 24 * 60 * 60 * 1000).toISOString();
+  const spent = moveStars(req.user.id, -plan.stars, 'verification', null, plan.id);
+  if (spent == null) return res.status(400).json({ error: 'الرصيد مش كفاية' });
+  q.setVerifiedUntil.run(until, req.user.id);
+  res.json(Object.assign(verificationView(req.user.id), { balance: spent }));
+});
+
 // طلب شراء باقة: السيرفر بيسأل البوابة، والتطبيق بياخد المرجع والتعليمات.
 app.post('/api/stars/buy', requireUser, async (req, res) => {
   if (!buyOpen()) return res.status(403).json({ error: 'شراء النجوم لسه مش متاح', available: false });
@@ -1440,6 +1667,36 @@ app.post('/api/payments/sha7nawy/webhook', (req, res) => {
   }
   ack();
 });
+
+// كل ٣٠ ثانية: الرسايل المجدولة اللي وقتها جه بتتبعت.
+{
+  const schedSweep = setInterval(function () {
+    let rows = [];
+    try { rows = q.schedDue.all(new Date().toISOString()); } catch (e) { rows = []; }
+    rows.forEach(function (row) {
+      try {
+        sendScheduled(row);
+      } catch (e) {
+        try { q.schedDone.run('failed', null, row.id); } catch (e2) {}
+      }
+    });
+  }, Math.max(200, Number(process.env.SCHEDULE_SWEEP_MS) || 30 * 1000));
+  if (schedSweep.unref) schedSweep.unref();
+}
+// كل دقيقة: أي تذكير رد وقته جه بيوصل لصاحب الرسالة، مرة واحدة.
+{
+  const remindSweep = setInterval(function () {
+    let rows = [];
+    try { rows = q.reminderDue.all(new Date().toISOString()); } catch (e) { rows = []; }
+    rows.forEach(function (row) {
+      try {
+        io.to('u:' + row.user_id).emit('reply:reminder', { peerId: row.peer_id, messageId: row.message_id, at: row.due_at });
+        q.reminderSent.run(row.id);
+      } catch (e) {}
+    });
+  }, Math.max(200, Number(process.env.REPLY_SWEEP_MS) || 60 * 1000));
+  if (remindSweep.unref) remindSweep.unref();
+}
 
 // كل دقيقتين: أي أمر عدّى عليه دقيقتين ولسه في الانتظار بنسأل عنه ونضيفه لو
 // البوابة بتقول إنه اتدفع.
@@ -1644,6 +1901,7 @@ function saveMessage(userId, scope, target, body, image, replyTo, audio) {
   }
   try {
     q.bumpMessages.run(userId);
+    addUserEvent(userId, 'first_message', '1');
     addXp(userId, XP_MESSAGE);
   } catch (e) {}
   return serializeMessage(q.messageById.get(Number(info.lastInsertRowid)));
@@ -1782,7 +2040,117 @@ app.post('/api/messages', requireUser, (req, res) => {
   }
   const message = saveMessage(req.user.id, scope, check, String((req.body && req.body.body) || '').trim(), image, replyTo, audio);
   roomsFor(message).forEach(function (room) { io.to(room).emit('message:new', message); });
+  // في الخاص: الطرف اللي بعت بيستنى رد، واللي رد بيقفل التذكير اللي عليه.
+  if (scope === 'dm' && check.dmUserId) {
+    // اللي بعت بيستنى رد، واللي رد بيقفل التذكير اللي عليه هو.
+    noteReply(req.user.id, check.dmUserId, message.id);
+  }
   res.json({ message });
+});
+
+/* ---------------- جدولة الرسائل ---------------- */
+const SCHEDULE_MIN_MS = 60 * 1000;
+const SCHEDULE_MAX_MS = 30 * 24 * 60 * 60 * 1000;
+
+function scheduledView(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    scope: row.scope,
+    targetId: row.scope === 'dm' ? row.dm_user_id : row.conv_id,
+    body: row.body,
+    sendAt: row.send_at,
+    status: row.status,
+    messageId: row.message_id || null,
+    createdAt: row.created_at,
+  };
+}
+
+// رسالة مجدولة: بتتخزن هنا وبتتبعت من السيرفر في وقتها، فالتليفون مش لازم
+// يكون فاتح. الحد الأدنى دقيقة، والأقصى ٣٠ يوم.
+app.post('/api/messages/schedule', requireUser, (req, res) => {
+  const scope = String((req.body && req.body.scope) || 'dm');
+  const targetId = Number((req.body && req.body.id) || 0) || 0;
+  const body = String((req.body && req.body.body) || '').trim();
+  const err = validateBody(body, false);
+  if (err) return res.status(400).json({ error: err });
+  const check = canPost(req.user.id, scope, targetId);
+  if (check.error) return res.status(403).json({ error: check.error });
+  const at = Date.parse(String((req.body && req.body.sendAt) || ''));
+  if (!Number.isFinite(at)) return res.status(400).json({ error: 'اختار وقت صحيح' });
+  const delta = at - Date.now();
+  if (delta < SCHEDULE_MIN_MS) return res.status(400).json({ error: 'الوقت لازم يكون بعد دقيقة على الأقل' });
+  if (delta > SCHEDULE_MAX_MS) return res.status(400).json({ error: 'أقصى مدة للجدولة ٣٠ يوم' });
+  const info = q.schedAdd.run(req.user.id, scope, scope === 'dm' ? null : (check.conversationId || null),
+    scope === 'dm' ? targetId : null, body, new Date(at).toISOString(), new Date().toISOString());
+  res.json({ scheduled: scheduledView(q.schedById.get(Number(info.lastInsertRowid))) });
+});
+
+// اللي لسه مستني عندي — بيعرض في المحادثة كرسالة معلقة.
+app.get('/api/messages/schedule', requireUser, (req, res) => {
+  res.json({ scheduled: q.schedMine.all(req.user.id).map(scheduledView) });
+});
+
+app.delete('/api/messages/schedule/:id', requireUser, (req, res) => {
+  const row = q.schedById.get(Number(req.params.id) || 0);
+  if (!row || row.user_id !== req.user.id) return res.status(404).json({ error: 'الرسالة مش موجودة' });
+  if (row.status !== 'pending') return res.status(400).json({ error: 'الرسالة اتبعتت خلاص' });
+  q.schedDone.run('canceled', null, row.id);
+  res.json({ ok: true });
+});
+
+function sendScheduled(row) {
+  const target = row.scope === 'dm'
+    ? { dmUserId: row.dm_user_id }
+    : { conversationId: row.conv_id };
+  const message = saveMessage(row.user_id, row.scope, target, row.body, null, null, null);
+  roomsFor(message).forEach(function (room) { io.to(room).emit('message:new', message); });
+  q.schedDone.run('sent', message.id, row.id);
+  return message;
+}
+
+/* ---------------- تذكير بالرد ---------------- */
+// الإعداد الافتراضي: تذكير واحد بعد ٢٤ ساعة من غير رد، وبيسكت أول ما يجي رد.
+// التطبيق بيقدر يطفيه لكل محادثة أو من الإعدادات، فالسيرفر بيبعت الحدث بس.
+const REPLY_REMINDER_MS = Math.max(1000,
+  (Number(process.env.REPLY_REMINDER_MINUTES) || 24 * 60) * 60 * 1000);
+
+function noteReply(userId, peerId, messageId) {
+  try {
+    // اللي بيرد بيقفل التذكير اللي عليه هو.
+    q.reminderClear.run(peerId, userId);
+    q.reminderAdd.run(userId, peerId, messageId, new Date(Date.now() + REPLY_REMINDER_MS).toISOString(), new Date().toISOString());
+  } catch (e) {}
+}
+
+/* ---------------- الملاحظات الخاصة ---------------- */
+// ملاحظات صاحب الحساب على محادثة: بتتقرا وبتتكتب من جلسته هو بس، وعمرها ما
+// بتتحط في رسالة ولا في أي payload بيوصل الطرف التاني.
+function noteScopeOk(scope) {
+  return scope === 'dm' || scope === 'group' || scope === 'channel';
+}
+
+app.get('/api/notes', requireUser, (req, res) => {
+  const scope = String((req.query && req.query.scope) || 'dm');
+  const targetId = Number((req.query && req.query.id) || 0) || 0;
+  if (!noteScopeOk(scope)) return res.status(400).json({ error: 'نوع المحادثة غلط' });
+  const row = q.noteGet.get(req.user.id, scope, targetId);
+  res.json({ body: row ? row.body : '', updatedAt: row ? row.updated_at : null });
+});
+
+app.put('/api/notes', requireUser, (req, res) => {
+  const scope = String((req.body && req.body.scope) || 'dm');
+  const targetId = Number((req.body && req.body.id) || 0) || 0;
+  if (!noteScopeOk(scope)) return res.status(400).json({ error: 'نوع المحادثة غلط' });
+  const body = String((req.body && req.body.body) || '').trim();
+  if (body.length > 2000) return res.status(400).json({ error: 'الملاحظة طويلة — ٢٠٠٠ حرف بالكتير' });
+  if (!body) {
+    q.noteDel.run(req.user.id, scope, targetId);
+    return res.json({ body: '', updatedAt: null });
+  }
+  const now = new Date().toISOString();
+  q.noteSet.run(req.user.id, scope, targetId, body, now);
+  res.json({ body: body, updatedAt: now });
 });
 
 // One number per chat, so a badge is the real unread count and not a guess.
@@ -2438,6 +2806,7 @@ io.on('connection', function (socket) {
   socket.on('call:invite', function (payload, ack) {
     try {
       q.bumpCalls.run(socket.user.id);
+      addUserEvent(socket.user.id, 'first_call', '1');
       addXp(socket.user.id, XP_CALL);
     } catch (e) {}
     try {
@@ -2927,6 +3296,47 @@ app.post('/g/:token/join', function (req, res) {
     q.addMember.run(conv.id, user.id, conv.type === 'channel' ? 'reader' : 'member', new Date().toISOString());
   }
   res.redirect(303, '/g/' + encodeURIComponent(token) + '?joined=1');
+});
+
+// صفحة الحساب العامة: نفس الرابط اللي التطبيق بيعرضه، وبتشتغل من غير تسجيل
+// دخول. بتعرض اللي صاحبه بيقبله للزوار بس: الاسم، المعرّف، رقم عرب شات،
+// الحالة، ورسالة الترحيب.
+function escapeHtml(v) {
+  return String(v == null ? '' : v).replace(/[&<>"']/g, function (c) {
+    return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+  });
+}
+const MOOD_TEXT = { happy: 'سعيد', busy: 'مشغول', open: 'متاح للتعارف', dnd: 'لا أرغب في الإزعاج' };
+app.get('/u/:handle', (req, res) => {
+  const row = q.userByHandle.get(String(req.params.handle || '').toLowerCase());
+  if (!row) {
+    return res.status(404).send('<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><title>الحساب مش موجود</title><body style="background:#0d0714;color:#fff;font-family:system-ui;display:flex;align-items:center;justify-content:center;height:100vh;margin:0"><div style="text-align:center"><h1 style="font-size:20px">الحساب مش موجود</h1><p style="opacity:.6">الرابط ده مش بيوصل لحساب على عرب شات.</p></div></body></html>');
+  }
+  const name = (row.display_name && String(row.display_name).trim()) || row.username;
+  const mood = row.mood && MOOD_TEXT[row.mood] ? MOOD_TEXT[row.mood] : '';
+  const welcome = row.welcome ? String(row.welcome) : '';
+  const joined = row.created_at ? String(row.created_at).slice(0, 10) : '';
+  const avatar = row.avatar ? (String(row.avatar).startsWith('http') ? String(row.avatar) : '/uploads/' + String(row.avatar)) : '';
+  const html = '<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">' +
+    '<meta name="viewport" content="width=device-width,initial-scale=1">' +
+    '<title>' + escapeHtml(name) + ' · عرب شات</title>' +
+    '<style>body{margin:0;background:radial-gradient(120% 80% at 50% 0%,#2a1140,#0d0714 60%);color:#fff;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px}'
+    + '.card{width:100%;max-width:420px;background:rgba(255,255,255,.04);border:1px solid rgba(168,85,247,.35);border-radius:24px;padding:26px 22px;text-align:center;box-shadow:0 20px 60px rgba(124,58,237,.25)}'
+    + '.pic{width:96px;height:96px;border-radius:50%;margin:0 auto 14px;display:flex;align-items:center;justify-content:center;font-size:34px;font-weight:700;background:linear-gradient(135deg,#7c3aed,#a855f7);overflow:hidden}'
+    + '.pic img{width:100%;height:100%;object-fit:cover}h1{font-size:22px;margin:0 0 4px}.h{opacity:.6;font-size:13px;direction:ltr}'
+    + '.row{display:flex;justify-content:space-between;font-size:13px;padding:9px 0;border-top:1px solid rgba(255,255,255,.08);margin-top:10px}'
+    + '.row span:first-child{opacity:.6}.welcome{margin-top:14px;font-size:14px;line-height:1.8;opacity:.9}'
+    + '.mood{display:inline-block;margin-top:10px;font-size:12px;padding:4px 12px;border-radius:20px;background:rgba(168,85,247,.18);color:#d8b4fe}'
+    + '.foot{margin-top:18px;font-size:11px;opacity:.45}</style></head><body><div class="card">' +
+    '<div class="pic">' + (avatar ? '<img src="' + escapeHtml(avatar) + '" alt="">' : escapeHtml(name.slice(0, 1))) + '</div>' +
+    '<h1>' + escapeHtml(name) + '</h1>' +
+    '<div class="h">@' + escapeHtml(row.username) + '</div>' +
+    (mood ? '<div class="mood">' + escapeHtml(mood) + '</div>' : '') +
+    (welcome ? '<div class="welcome">' + escapeHtml(welcome) + '</div>' : '') +
+    (row.arabchat_id ? '<div class="row"><span>رقم عرب شات</span><span style="direction:ltr">' + escapeHtml(row.arabchat_id) + '</span></div>' : '') +
+    (joined ? '<div class="row"><span>على عرب شات من</span><span style="direction:ltr">' + escapeHtml(joined) + '</span></div>' : '') +
+    '<div class="foot">عرب شات · تواصل · اتكلم · شارك</div></div></body></html>';
+  res.type('html').send(html);
 });
 
 app.use(function (req, res) {
