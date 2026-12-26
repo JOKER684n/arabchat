@@ -109,6 +109,10 @@ if (userColumns.indexOf('verified_until') === -1) {
 if (userColumns.indexOf('mood') === -1) {
   db.exec('ALTER TABLE users ADD COLUMN mood TEXT');
 }
+// فرق التوقيت بالساعات*60 (دقايق): بيخلي التطبيق يعرض ساعة الطرف التاني.
+if (userColumns.indexOf('tz_offset') === -1) {
+  db.exec('ALTER TABLE users ADD COLUMN tz_offset INTEGER');
+}
 if (userColumns.indexOf('welcome') === -1) {
   db.exec('ALTER TABLE users ADD COLUMN welcome TEXT');
 }
@@ -337,8 +341,8 @@ db.exec(`
 const q = {
   insertUser: db.prepare('INSERT INTO users (username, username_lower, password_hash, created_at, display_name) VALUES (?, ?, ?, ?, ?)'),
   userByName: db.prepare('SELECT * FROM users WHERE username_lower = ?'),
-  userById: db.prepare('SELECT id, username, display_name, arabchat_id, mood, welcome, avatar, verified, verified_until, last_seen, msg_from, created_at FROM users WHERE id = ?'),
-  userByHandle: db.prepare('SELECT id, username, display_name, arabchat_id, mood, welcome, avatar, verified, verified_until, created_at FROM users WHERE username_lower = ?'),
+  userById: db.prepare('SELECT id, username, display_name, arabchat_id, mood, welcome, avatar, verified, verified_until, last_seen, msg_from, created_at, tz_offset FROM users WHERE id = ?'),
+  userByHandle: db.prepare('SELECT id, username, display_name, arabchat_id, mood, welcome, avatar, verified, verified_until, created_at, tz_offset FROM users WHERE username_lower = ?'),
   setArabchatId: db.prepare('UPDATE users SET arabchat_id = ? WHERE id = ? AND (arabchat_id IS NULL OR arabchat_id = \'\')'),
   setMood: db.prepare('UPDATE users SET mood = ? WHERE id = ?'),
   setVerifiedUntil: db.prepare('UPDATE users SET verified_until = ? WHERE id = ?'),
@@ -812,6 +816,7 @@ function withDecor(user) {
     // رقم عرب شات: هوية ثابتة، مش بتتغير لو المعرّف اتغير.
     arabchat_id: user.arabchat_id || null,
     mood: user.mood || null,
+    tzOffset: user.tz_offset == null ? null : Number(user.tz_offset),
     welcome: user.welcome || null,
     // رابط الحساب بيتحسب من المعرّف الحالي، فتغيير المعرّف بيغيّر الرابط.
     link: publicProfileLink(user.username),
@@ -1125,7 +1130,7 @@ app.get('/api/users/:id/profile', requireUser, (req, res) => {
   const user = q.userById.get(id);
   if (!user) return res.status(404).json({ error: 'المستخدم مش موجود' });
   res.json({
-    user: withDecor({ id: user.id, username: user.username, display_name: user.display_name, arabchat_id: user.arabchat_id, mood: user.mood, welcome: user.welcome, avatar: user.avatar || null, verified: !!user.verified, verified_until: user.verified_until || null, last_seen: user.last_seen || null, created_at: user.created_at || null }),
+    user: withDecor({ id: user.id, username: user.username, display_name: user.display_name, arabchat_id: user.arabchat_id, mood: user.mood, tzOffset: user.tz_offset == null ? null : Number(user.tz_offset), welcome: user.welcome, avatar: user.avatar || null, verified: !!user.verified, verified_until: user.verified_until || null, last_seen: user.last_seen || null, created_at: user.created_at || null }),
     stats: statsView(id),
     counts: socialCounts(id),
     friendState: friendState(req.user.id, id),
@@ -2355,6 +2360,13 @@ app.patch('/api/me', requireUser, (req, res) => {
   const body = req.body || {};
   // The free display name is separate from the handle: it can be anything, the
   // handle keeps the id rules.
+  // فرق التوقيت: بيتبعت من الجهاز، وبيستخدم لعرض ساعة الطرف التاني.
+  if (body.tz_offset != null) {
+    const off = Math.round(Number(body.tz_offset));
+    if (Number.isFinite(off) && off >= -840 && off <= 840) {
+      try { db.prepare('UPDATE users SET tz_offset = ? WHERE id = ?').run(off, req.user.id); } catch (e) {}
+    }
+  }
   if (body.display_name != null) {
     const dn = cleanText(body.display_name, 40);
     if (dn.length < 1) return res.status(400).json({ error: 'اكتب اسم' });
