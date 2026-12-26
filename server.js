@@ -198,6 +198,43 @@ db.exec(`
     note TEXT,
     created_at TEXT NOT NULL
   );
+
+  -- أوامر شراء النجوم. كل محاولة ليها order_id، والمرجع من بوابة الدفع فريد،
+  -- وكل تسليم webhook بيتسجل عشان مايتحسبش مرتين.
+  CREATE TABLE IF NOT EXISTS star_orders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id TEXT NOT NULL UNIQUE,
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    pack_id TEXT NOT NULL,
+    stars INTEGER NOT NULL,
+    amount INTEGER NOT NULL,
+    number TEXT NOT NULL,
+    method TEXT NOT NULL,
+    reference TEXT,
+    status TEXT NOT NULL DEFAULT 'pending',
+    instruction TEXT,
+    created_at TEXT NOT NULL,
+    paid_at TEXT
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS star_orders_reference ON star_orders(reference);
+  -- إعدادات بتتغير من السيرفر: الأسعار والباقات وإصدار التطبيق.
+  CREATE TABLE IF NOT EXISTS app_config (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS star_order_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_row INTEGER NOT NULL REFERENCES star_orders(id),
+    reference TEXT,
+    delivery_id TEXT,
+    event TEXT,
+    status TEXT,
+    amount INTEGER,
+    note TEXT,
+    created_at TEXT NOT NULL
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS star_order_events_delivery ON star_order_events(delivery_id);
 `);
 
 db.exec(`CREATE TABLE IF NOT EXISTS decorations (
@@ -303,6 +340,18 @@ const q = {
   setStars: db.prepare('INSERT INTO star_balance (user_id, balance) VALUES (?, ?) ON CONFLICT(user_id) DO UPDATE SET balance = excluded.balance'),
   addLedger: db.prepare('INSERT INTO star_ledger (user_id, delta, reason, peer_id, note, created_at) VALUES (?, ?, ?, ?, ?, ?)'),
   ledgerFor: db.prepare('SELECT * FROM star_ledger WHERE user_id = ? ORDER BY id DESC LIMIT ?'),
+  orderInsert: db.prepare('INSERT INTO star_orders (order_id, user_id, pack_id, stars, amount, number, method, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'),
+  orderById: db.prepare('SELECT * FROM star_orders WHERE order_id = ?'),
+  orderByRowId: db.prepare('SELECT * FROM star_orders WHERE id = ?'),
+  orderByReference: db.prepare('SELECT * FROM star_orders WHERE reference = ?'),
+  orderSetCreated: db.prepare("UPDATE star_orders SET reference = ?, instruction = ? WHERE id = ? AND status = 'pending'"),
+  orderSetStatus: db.prepare('UPDATE star_orders SET status = ? WHERE id = ?'),
+  orderSetPaid: db.prepare("UPDATE star_orders SET status = 'paid', paid_at = ? WHERE id = ? AND status = 'pending'"),
+  orderPending: db.prepare("SELECT * FROM star_orders WHERE status = 'pending' AND reference IS NOT NULL AND created_at < ? ORDER BY id ASC LIMIT ?"),
+  orderForUser: db.prepare('SELECT * FROM star_orders WHERE user_id = ? ORDER BY id DESC LIMIT ?'),
+  configGet: db.prepare('SELECT value FROM app_config WHERE key = ?'),
+  configSet: db.prepare('INSERT INTO app_config (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'),
+  eventInsert: db.prepare('INSERT INTO star_order_events (order_row, reference, delivery_id, event, status, amount, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(delivery_id) DO NOTHING'),
   getStats: db.prepare('SELECT * FROM user_stats WHERE user_id = ?'),
   initStats: db.prepare('INSERT OR IGNORE INTO user_stats (user_id) VALUES (?)'),
   addXp: db.prepare('UPDATE user_stats SET xp = xp + ? WHERE user_id = ?'),
@@ -1044,11 +1093,8 @@ app.get('/api/stars', requireUser, (req, res) => {
     // Buying stars is not built: there is no payment account yet, and the app
     // must not take money before one exists. The list is here so the screen can
     // show the entry as unavailable instead of hiding it.
-    packages: [
-      { id: 'small', stars: 50, price: null, available: false },
-      { id: 'medium', stars: 150, price: null, available: false },
-      { id: 'large', stars: 500, price: null, available: false },
-    ],
+    packages: packsView(),
+    orders: q.orderForUser.all(req.user.id, 10).map(orderView),
   });
 });
 
@@ -1092,6 +1138,322 @@ app.post('/api/gifts', requireUser, (req, res) => {
   roomsFor(message).forEach(function (room) { io.to(room).emit('message:new', message); });
   res.json({ balance: after, gift: gift, message: message });
 });
+
+/* ---------------- شراء النجوم (بوابة Sha7nawy) ----------------
+   الرصيد بيتزاد هنا وبس: بعد webhook متحقق من توقيعه، أو بعد تسوية
+   بالاستعلام عن المرجع. العميل ما بيبعتش عدد النجوم ولا السعر — بيبعت
+   الباقة ورقم المحفظة، والسعر والعدد من جدول السيرفر.
+   المفاتيح في بيئة السيرفر بس، ومش بتوصل التطبيق أبدًا.
+*/
+const SHA7NAWY_BASE = (process.env.SHA7NAWY_BASE_URL || 'https://gate.sha7nawy.com').replace(/\/+$/, '');
+const SHA7NAWY_PUBLIC = process.env.SHA7NAWY_PUBLIC_KEY || '';
+const SHA7NAWY_SECRET = process.env.SHA7NAWY_SECRET_KEY || '';
+const SHA7_METHODS = ['vf_cash', 'or_cash', 'et_cash'];
+// الشراء مقفول لحد ما صاحب المشروع يفتحه من إعدادات السيرفر.
+const STARS_BUY_FLAG = process.env.STARS_BUY_ENABLED === '1';
+// الأسعار الافتراضية بس — القيمة الحقيقية بتتقري من إعدادات السيرفر
+// (جدول app_config أو STAR_PACKS_JSON)، فتغيير السعر مش محتاج بناء تطبيق.
+const DEFAULT_STAR_PACKS = [
+  { id: 'small', stars: 50, amount: 20 },
+  { id: 'medium', stars: 150, amount: 50 },
+  { id: 'large', stars: 500, amount: 150 },
+];
+function configGet(key) {
+  try {
+    const row = q.configGet.get(key);
+    return row ? row.value : null;
+  } catch (e) { return null; }
+}
+function configSet(key, value) {
+  q.configSet.run(key, value, new Date().toISOString());
+}
+function cleanPacks(list) {
+  return (Array.isArray(list) ? list : []).map(function (p) {
+    return {
+      id: String((p && p.id) || ''),
+      stars: Math.round(Number(p && p.stars) || 0),
+      amount: Math.round(Number(p && p.amount) || 0),
+    };
+  }).filter(function (p) {
+    return p.id && p.stars > 0 && p.amount >= 5 && p.amount <= 10000;
+  });
+}
+function starPacks() {
+  const raw = configGet('star_packs') || process.env.STAR_PACKS_JSON || '';
+  if (raw) {
+    try {
+      const clean = cleanPacks(JSON.parse(raw));
+      if (clean.length) return clean;
+    } catch (e) {}
+  }
+  return DEFAULT_STAR_PACKS;
+}
+// إصدار التطبيق اللي التطبيق بيعرض عنه تنبيه تحديث — بيتقري من الإعدادات برضه.
+function appVersionInfo() {
+  const fallback = {
+    versionCode: 0,
+    versionName: '',
+    url: 'https://github.com/JOKER684n/arabchat/releases/latest',
+    notes: '',
+  };
+  const raw = configGet('app_version') || process.env.APP_VERSION_JSON || '';
+  if (raw) {
+    try { Object.assign(fallback, JSON.parse(raw)); } catch (e) {}
+  }
+  return {
+    versionCode: Math.max(0, Math.round(Number(fallback.versionCode) || 0)),
+    versionName: String(fallback.versionName || ''),
+    url: String(fallback.url || ''),
+    notes: String(fallback.notes || ''),
+  };
+}
+function buyOpen() {
+  return STARS_BUY_FLAG && !!SHA7NAWY_PUBLIC && !!SHA7NAWY_SECRET;
+}
+function publicBase() {
+  return (process.env.PUBLIC_BASE_URL || 'https://arab-chat.song-dev.my.id').replace(/\/$/, '');
+}
+// الفلوس بالقرش: المقارنة والجمع مايعتمدوش على كسور عايمة.
+function moneyCents(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.round(n * 100) : null;
+}
+// 100.0 بيتوقّع "100" — البوابة بتبعت المبلغ عريان من غير كسور.
+function signAmount(v) {
+  const c = moneyCents(v);
+  if (c == null) return String(v);
+  return String(c / 100).replace(/\.0+$/, '');
+}
+function newOrderId(userId) {
+  return 'stars-' + userId + '-' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex');
+}
+function orderView(row) {
+  if (!row) return null;
+  return {
+    orderId: row.order_id,
+    packId: row.pack_id,
+    stars: row.stars,
+    amount: row.amount,
+    method: row.method,
+    number: row.number,
+    reference: row.reference || null,
+    status: row.status,
+    instruction: row.instruction || null,
+    createdAt: row.created_at,
+    paidAt: row.paid_at || null,
+  };
+}
+function packsView() {
+  const open = buyOpen();
+  return starPacks().map(function (p) {
+    return { id: p.id, stars: p.stars, price: p.amount, currency: 'EGP', available: open };
+  });
+}
+
+// تسجيل التسليم + إضافة النجوم، في معاملة واحدة. بيرجع credited:false لما
+// التسليم يكون متكرر أو الأمر مش في انتظار أو المبلغ مش مطابق.
+const creditStarOrder = db.transaction(function (order, info) {
+  const stamp = new Date().toISOString();
+  const ins = q.eventInsert.run(order.id, info.reference || null, info.deliveryId || null,
+    info.event || null, info.status || null, moneyCents(info.amount), info.note || null, stamp);
+  if (!ins.changes) return { credited: false, reason: 'duplicate' };
+  const fresh = q.orderByRowId.get(order.id);
+  if (!fresh || fresh.status !== 'pending') return { credited: false, reason: 'not_pending' };
+  if (moneyCents(info.amount) !== moneyCents(fresh.amount)) return { credited: false, reason: 'amount' };
+  const paid = q.orderSetPaid.run(stamp, fresh.id);
+  if (!paid.changes) return { credited: false, reason: 'not_pending' };
+  moveStars(fresh.user_id, fresh.stars, 'purchase', null, fresh.reference || fresh.order_id);
+  return { credited: true, userId: fresh.user_id, stars: fresh.stars };
+});
+
+// توقيع البوابة: hex HMAC-SHA256 على reference|number|amount|method|status
+// بالمفتاح السري، ومقارنة بزمن ثابت.
+function verifySha7Signature(headers, body) {
+  const got = String((headers && headers['x-sha7nawy-signature-256']) || '').trim().toLowerCase();
+  if (!got || !SHA7NAWY_SECRET) return false;
+  const data = (body && body.data) || {};
+  const raw = [data.reference, data.number, signAmount(data.amount), data.method, data.status]
+    .map(function (v) { return v == null ? '' : String(v); })
+    .join('|');
+  const mac = crypto.createHmac('sha256', SHA7NAWY_SECRET).update(raw).digest('hex');
+  const a = Buffer.from(mac, 'hex');
+  const b = Buffer.from(got, 'hex');
+  if (a.length === 0 || a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+async function sha7Create(order) {
+  const payload = {
+    order_id: order.order_id,
+    number: order.number,
+    amount: order.amount,
+    method: order.method,
+    description: 'شراء ' + order.stars + ' نجمة — عرب شات',
+    webhook_url: publicBase() + '/api/payments/sha7nawy/webhook',
+    metadata: { user_id: order.user_id, pack_id: order.pack_id, stars: order.stars },
+  };
+  const res = await fetch(SHA7NAWY_BASE + '/api/v2/payment/create', {
+    method: 'POST',
+    headers: {
+      Authorization: SHA7NAWY_PUBLIC,
+      'X-App-Name': 'ArabChat',
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify(payload),
+  });
+  const text = await res.text();
+  let json = null;
+  try { json = JSON.parse(text); } catch (e) {}
+  return { ok: res.ok, status: res.status, json: json, text: text };
+}
+
+async function sha7Info(reference) {
+  const res = await fetch(SHA7NAWY_BASE + '/api/v2/payment/info/' + encodeURIComponent(reference), {
+    headers: { Authorization: SHA7NAWY_SECRET, 'X-App-Name': 'ArabChat', Accept: 'application/json' },
+  });
+  const text = await res.text();
+  let json = null;
+  try { json = JSON.parse(text); } catch (e) {}
+  return { ok: res.ok, status: res.status, json: json, text: text };
+}
+
+// التسوية: بنسأل البوابة عن الأمر اللي لسه في الانتظار، ونمرّره على نفس
+// دالة الإضافة بالظبط. 401 = مشكلة مفتاح؛ 404 (حتى لو صفحة nginx) = المرجع
+// مش موجود، ومش دليل على إن المفتاح غلط.
+async function reconcileOrder(row) {
+  if (!row || row.status !== 'pending' || !row.reference) return { credited: false, reason: 'skip' };
+  let info;
+  try { info = await sha7Info(row.reference); } catch (e) { return { credited: false, reason: 'network' }; }
+  if (info.status === 401) return { credited: false, reason: 'key' };
+  if (info.status === 404) return { credited: false, reason: 'not_found' };
+  if (!info.ok || !info.json) return { credited: false, reason: 'bad_response' };
+  const data = info.json.data || {};
+  if (String(data.status || '').toLowerCase() !== 'completed') return { credited: false, reason: 'not_completed' };
+  if (data.reference && String(data.reference) !== String(row.reference)) return { credited: false, reason: 'reference' };
+  if (data.metadata && data.metadata.user_id != null && Number(data.metadata.user_id) !== Number(row.user_id)) {
+    return { credited: false, reason: 'owner' };
+  }
+  const out = creditStarOrder(row, {
+    reference: row.reference,
+    deliveryId: null,
+    event: 'reconcile',
+    status: 'completed',
+    amount: data.amount,
+    note: 'reconcile',
+  });
+  if (out.credited) {
+    try { io.to('u:' + out.userId).emit('stars:balance', { balance: starBalance(out.userId) }); } catch (e) {}
+  }
+  return out;
+}
+
+// إصدار التطبيق: التطبيق بيسأل عنه عشان يعرض تنبيه التحديث من غير ما ينزل نسخة.
+app.get('/api/app/version', (req, res) => {
+  res.json(appVersionInfo());
+});
+
+// تغيير الأسعار أو الباقات أو إصدار التطبيق من غير بناء تطبيق. محمي بتوكن
+// النشر، ولو التوكن مش متظبط في البيئة الراوت مقفول خالص.
+app.post('/api/admin/config', (req, res) => {
+  const token = process.env.APK_TOKEN || '';
+  if (!token || String(req.headers['x-apk-token'] || '') !== token) return res.status(403).json({ error: 'forbidden' });
+  const key = String((req.body && req.body.key) || '');
+  if (key !== 'star_packs' && key !== 'app_version') return res.status(400).json({ error: 'unknown key' });
+  const value = req.body ? req.body.value : null;
+  const text = typeof value === 'string' ? value : JSON.stringify(value);
+  if (key === 'star_packs') {
+    let parsed = null;
+    try { parsed = JSON.parse(text); } catch (e) { parsed = null; }
+    const clean = cleanPacks(parsed);
+    if (!clean.length) return res.status(400).json({ error: 'bad packs' });
+    configSet('star_packs', JSON.stringify(clean));
+  } else {
+    let parsed = null;
+    try { parsed = JSON.parse(text); } catch (e) { parsed = null; }
+    if (!parsed || !Number(parsed.versionCode)) return res.status(400).json({ error: 'bad version' });
+    configSet('app_version', JSON.stringify(parsed));
+  }
+  res.json({ ok: true, starPacks: starPacks(), appVersion: appVersionInfo() });
+});
+
+// طلب شراء باقة: السيرفر بيسأل البوابة، والتطبيق بياخد المرجع والتعليمات.
+app.post('/api/stars/buy', requireUser, async (req, res) => {
+  if (!buyOpen()) return res.status(403).json({ error: 'شراء النجوم لسه مش متاح', available: false });
+  const body = req.body || {};
+  const pack = starPacks().find(function (p) { return p.id === String(body.pack_id || ''); });
+  if (!pack) return res.status(404).json({ error: 'الباقة مش موجودة' });
+  const number = String(body.number || '').replace(/[^0-9]/g, '');
+  if (!/^01[0125][0-9]{8}$/.test(number)) {
+    return res.status(400).json({ error: 'اكتب رقم محفظة صحيح: 11 رقم يبدأ بـ 010 أو 011 أو 012 أو 015' });
+  }
+  const method = String(body.method || '');
+  if (SHA7_METHODS.indexOf(method) === -1) return res.status(400).json({ error: 'اختار طريقة دفع من المتاح' });
+  const orderId = newOrderId(req.user.id);
+  q.orderInsert.run(orderId, req.user.id, pack.id, pack.stars, pack.amount, number, method, 'pending', new Date().toISOString());
+  const row = q.orderById.get(orderId);
+  let out;
+  try { out = await sha7Create(row); } catch (e) { out = { ok: false, status: 0 }; }
+  const data = (out.json && out.json.data) || {};
+  const reference = data.reference ? String(data.reference) : '';
+  if (!out.ok || !reference) {
+    q.orderSetStatus.run('failed', row.id);
+    return res.status(502).json({ error: 'البوابة مش ردت — جرّب تاني', gatewayStatus: out.status });
+  }
+  const instruction = data.instruction || data.message || null;
+  q.orderSetCreated.run(reference, instruction == null ? null : String(instruction), row.id);
+  res.json({ order: orderView(q.orderById.get(orderId)), instruction: instruction == null ? null : String(instruction) });
+});
+
+// التطبيق بيسأل عن أمره: بنرد بالحالة، ولو لسه في الانتظار بنسأل البوابة
+// الأول (بعد ٥ ثواني من الإنشاء عشان ما نضربش البوابة بكل فتحة).
+app.get('/api/stars/order/:orderId', requireUser, async (req, res) => {
+  const row = q.orderById.get(String(req.params.orderId || ''));
+  if (!row || row.user_id !== req.user.id) return res.status(404).json({ error: 'الأمر مش موجود' });
+  if (row.status === 'pending' && row.reference && Date.now() - Date.parse(row.created_at) > 5000) {
+    try { await reconcileOrder(row); } catch (e) {}
+  }
+  res.json({ order: orderView(q.orderById.get(row.order_id)), balance: starBalance(req.user.id) });
+});
+
+// webhook البوابة. الرد دايمًا 200 بسرعة لأنهم بيعيدوا ٣ مرات بتأخير متزايد،
+// والتوقيع الغلط هو الحالة الوحيدة اللي بترجع 401.
+app.post('/api/payments/sha7nawy/webhook', (req, res) => {
+  const ack = function () { res.status(200).json({ status: 'received' }); };
+  const body = req.body || {};
+  const data = body.data || {};
+  if (!verifySha7Signature(req.headers, body)) return res.status(401).json({ status: 'invalid_signature' });
+  const reference = data.reference ? String(data.reference) : '';
+  const row = reference ? q.orderByReference.get(reference) : null;
+  if (!row) return ack();
+  const event = String(body.event || '');
+  const status = String(data.status || '').toLowerCase();
+  if (event !== 'transaction.completed' || status !== 'completed') return ack();
+  if (data.metadata && data.metadata.user_id != null && Number(data.metadata.user_id) !== Number(row.user_id)) return ack();
+  const deliveryId = String(req.headers['x-sha7nawy-delivery'] || '') || null;
+  let out;
+  try {
+    out = creditStarOrder(row, { reference: reference, deliveryId: deliveryId, event: event, status: status, amount: data.amount, note: 'webhook' });
+  } catch (e) { out = { credited: false, reason: 'error' }; }
+  if (out.credited) {
+    try { io.to('u:' + out.userId).emit('stars:balance', { balance: starBalance(out.userId) }); } catch (e) {}
+  }
+  ack();
+});
+
+// كل دقيقتين: أي أمر عدّى عليه دقيقتين ولسه في الانتظار بنسأل عنه ونضيفه لو
+// البوابة بتقول إنه اتدفع.
+if (SHA7NAWY_SECRET) {
+  const sweep = setInterval(async function () {
+    if (!buyOpen()) return;
+    let rows = [];
+    try { rows = q.orderPending.all(new Date(Date.now() - 2 * 60 * 1000).toISOString(), 10); } catch (e) { rows = []; }
+    for (const row of rows) {
+      try { await reconcileOrder(row); } catch (e) {}
+    }
+  }, 2 * 60 * 1000);
+  if (sweep.unref) sweep.unref();
+}
 
 /* ---------------- المحادثات ---------------- */
 function conversationView(row) {
