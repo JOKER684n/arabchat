@@ -100,6 +100,12 @@ if (userColumns.indexOf('msg_from') === -1) db.exec("ALTER TABLE users ADD COLUM
 // A real, server-side verified flag: any account can be marked, the client only renders it.
 if (userColumns.indexOf('verified') === -1) db.exec('ALTER TABLE users ADD COLUMN verified INTEGER NOT NULL DEFAULT 0');
 if (userColumns.indexOf('email') === -1) db.exec('ALTER TABLE users ADD COLUMN email TEXT');
+// اسم العرض حقل حر، والمعرّف (@) هو اللي بيستخدمه البحث وقواعد الآي دي.
+if (userColumns.indexOf('display_name') === -1) {
+  db.exec('ALTER TABLE users ADD COLUMN display_name TEXT');
+  // Nobody ends up nameless: the old single value becomes both.
+  db.exec("UPDATE users SET display_name = username WHERE display_name IS NULL OR display_name = ''");
+}
 try { db.exec('CREATE UNIQUE INDEX IF NOT EXISTS users_email_unique ON users(email) WHERE email IS NOT NULL'); } catch (e) {}
 // Seeded verified accounts: a real column, so anyone can be marked later.
 try {
@@ -173,6 +179,24 @@ db.exec(`
     user_id INTEGER NOT NULL REFERENCES users(id),
     created_at TEXT NOT NULL,
     PRIMARY KEY (conversation_id, user_id)
+  );
+`);
+
+// النجوم: رصيد ودفتر حركات. كل تغيير بيتكتب في الدفتر، والرصيد بيتحسب على
+// السيرفر بس — العميل ما بيبعتش رصيد ولا بيحدد سعر.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS star_balance (
+    user_id INTEGER PRIMARY KEY REFERENCES users(id),
+    balance INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE TABLE IF NOT EXISTS star_ledger (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    delta INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    peer_id INTEGER REFERENCES users(id),
+    note TEXT,
+    created_at TEXT NOT NULL
   );
 `);
 
@@ -274,6 +298,10 @@ const q = {
   myNicknames: db.prepare('SELECT target_id, name FROM nicknames WHERE owner_id = ?'),
   setNickname: db.prepare('INSERT INTO nicknames (owner_id, target_id, name, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(owner_id, target_id) DO UPDATE SET name = excluded.name, updated_at = excluded.updated_at'),
   clearNickname: db.prepare('DELETE FROM nicknames WHERE owner_id = ? AND target_id = ?'),
+  getStars: db.prepare('SELECT balance FROM star_balance WHERE user_id = ?'),
+  setStars: db.prepare('INSERT INTO star_balance (user_id, balance) VALUES (?, ?) ON CONFLICT(user_id) DO UPDATE SET balance = excluded.balance'),
+  addLedger: db.prepare('INSERT INTO star_ledger (user_id, delta, reason, peer_id, note, created_at) VALUES (?, ?, ?, ?, ?, ?)'),
+  ledgerFor: db.prepare('SELECT * FROM star_ledger WHERE user_id = ? ORDER BY id DESC LIMIT ?'),
   getStats: db.prepare('SELECT * FROM user_stats WHERE user_id = ?'),
   initStats: db.prepare('INSERT OR IGNORE INTO user_stats (user_id) VALUES (?)'),
   addXp: db.prepare('UPDATE user_stats SET xp = xp + ? WHERE user_id = ?'),
@@ -512,8 +540,52 @@ function statsRow(userId) {
     return { user_id: userId, messages_sent: 0, calls_started: 0, active_days: 0, last_active_day: null, xp: 0 };
   }
 }
+/* ---------------- النجوم ----------------
+   القاعدة: ٥ نجوم كل ما المستوى يطلع، ونجمة كل يوم نشاط (مرة في اليوم).
+   التحويل والهدايا بيتخصموا من الرصيد اللي على السيرفر، ومافيش رصيد بالسالب،
+   وكل حركة بتتكتب في دفتر بالطرف التاني والسبب. الشراء بالفلوس مش مبني خالص. */
+const STARS_PER_LEVEL = 5;
+const STARS_PER_DAY = 1;
+
+const GIFT_CATALOGUE = [
+  { id: 'rose', name: 'وردة', emoji: '🌹', price: 5 },
+  { id: 'heart', name: 'قلب', emoji: '💜', price: 10 },
+  { id: 'crown', name: 'تاج', emoji: '👑', price: 25 },
+  { id: 'rocket', name: 'صاروخ', emoji: '🚀', price: 50 },
+  { id: 'diamond', name: 'ألماسة', emoji: '💎', price: 100 },
+];
+
+function starBalance(userId) {
+  const row = q.getStars.get(userId);
+  return row ? row.balance : 0;
+}
+
+// One movement, one ledger row, inside one transaction. Returns the new balance
+// or null when the account cannot cover it.
+const moveStars = db.transaction(function (userId, delta, reason, peerId, note) {
+  const current = starBalance(userId);
+  const next = current + delta;
+  if (next < 0) return null;
+  q.setStars.run(userId, next);
+  q.addLedger.run(userId, delta, reason, peerId || null, note || null, new Date().toISOString());
+  return next;
+});
+
+function grantStars(userId, delta, reason, peerId, note) {
+  if (!delta) return starBalance(userId);
+  const next = moveStars(userId, delta, reason, peerId, note);
+  return next == null ? starBalance(userId) : next;
+}
+
 function addXp(userId, amount) {
-  try { q.addXp.run(amount, userId); } catch (e) {}
+  try {
+    const before = levelForXp(statsRow(userId).xp || 0);
+    q.addXp.run(amount, userId);
+    const after = levelForXp(statsRow(userId).xp || 0);
+    if (after > before) {
+      grantStars(userId, STARS_PER_LEVEL * (after - before), 'level_up', null, 'level ' + after);
+    }
+  } catch (e) {}
 }
 // One touch per user per day: the first request of the day counts as active.
 function touchActiveDay(userId) {
@@ -524,6 +596,7 @@ function touchActiveDay(userId) {
     q.setActiveDay.run(day, userId);
     q.bumpActiveDays.run(userId);
     addXp(userId, XP_DAY);
+    grantStars(userId, STARS_PER_DAY, 'active_day', null, day);
   } catch (e) {}
 }
 function statsView(userId) {
@@ -549,7 +622,11 @@ function withStats(user) {
 
 function withDecor(user) {
   if (!user) return user;
-  return Object.assign({}, user, { decoration: decorationFor(user.id) });
+  return Object.assign({}, user, {
+    decoration: decorationFor(user.id),
+    // Falls back to the username, so an older row can never render nameless.
+    display_name: (user.display_name && String(user.display_name).trim()) || user.username,
+  });
 }
 
 function idError(username, userId) {
@@ -618,6 +695,7 @@ function serializeMessage(row) {
 /* ---------------- الحسابات ---------------- */
 app.post('/api/register', (req, res) => {
   const username = cleanText(req.body && req.body.username, 24);
+  const displayName = cleanText(req.body && req.body.display_name, 40);
   const password = req.body && req.body.password;
   const error = validateCredentials(username, password);
   if (error) return res.status(400).json({ error });
@@ -941,6 +1019,77 @@ app.post('/api/channels/:id/view', requireUser, (req, res) => {
   if (!conv || conv.type !== 'channel') return res.status(404).json({ error: 'القناة مش موجودة' });
   q.addChannelView.run(id, req.user.id, new Date().toISOString());
   res.json({ views: q.countChannelViews.get(id).n });
+});
+
+/* ---------------- النجوم: الرصيد، التحويل، الهدايا ---------------- */
+function ledgerView(row) {
+  return {
+    id: row.id,
+    delta: row.delta,
+    reason: row.reason,
+    peerId: row.peer_id || null,
+    note: row.note || null,
+    createdAt: row.created_at,
+    balance: starBalance(row.user_id),
+  };
+}
+
+app.get('/api/stars', requireUser, (req, res) => {
+  const limit = Math.min(100, Math.max(1, Number((req.query && req.query.limit) || 40) || 40));
+  res.json({
+    balance: starBalance(req.user.id),
+    ledger: q.ledgerFor.all(req.user.id, limit).map(ledgerView),
+    gifts: GIFT_CATALOGUE,
+    // Buying stars is not built: there is no payment account yet, and the app
+    // must not take money before one exists. The list is here so the screen can
+    // show the entry as unavailable instead of hiding it.
+    packages: [
+      { id: 'small', stars: 50, price: null, available: false },
+      { id: 'medium', stars: 150, price: null, available: false },
+      { id: 'large', stars: 500, price: null, available: false },
+    ],
+  });
+});
+
+// Send stars to another account. The amount is a positive integer, the balance
+// is read here, and both sides get a ledger row.
+app.post('/api/stars/send', requireUser, (req, res) => {
+  const to = Number((req.body && req.body.to) || 0) || 0;
+  const amount = Number((req.body && req.body.amount) || 0) || 0;
+  if (to === req.user.id) return res.status(400).json({ error: 'مش هتبعت لنفسك' });
+  if (!q.userById.get(to)) return res.status(404).json({ error: 'المستخدم مش موجود' });
+  if (!Number.isInteger(amount) || amount < 1) return res.status(400).json({ error: 'اكتب عدد نجوم صحيح' });
+  if (eitherBlocked(req.user.id, to)) return res.status(403).json({ error: 'مش متاح بينكم' });
+  const balance = starBalance(req.user.id);
+  if (balance < amount) return res.status(400).json({ error: 'الرصيد مش كفاية — عندك ' + balance + ' نجمة' });
+  const mine = moveStars(req.user.id, -amount, 'sent', to, null);
+  if (mine == null) return res.status(400).json({ error: 'الرصيد مش كفاية' });
+  const theirs = moveStars(to, amount, 'received', req.user.id, null);
+  if (theirs == null) {
+    // Cannot happen with a positive amount, but undo rather than lose stars.
+    moveStars(req.user.id, amount, 'refund', to, 'transfer failed');
+    return res.status(500).json({ error: 'مش عارف أحول دلوقتي' });
+  }
+  res.json({ balance: mine, sent: amount, to: to });
+});
+
+// A gift spends stars from the sender and lands in the chat as a message, so
+// the other person actually receives something they can see.
+app.post('/api/gifts', requireUser, (req, res) => {
+  const to = Number((req.body && req.body.to) || 0) || 0;
+  const giftId = String((req.body && req.body.gift) || '');
+  const gift = GIFT_CATALOGUE.find(function (g) { return g.id === giftId; });
+  if (!gift) return res.status(404).json({ error: 'الهدية مش موجودة' });
+  if (to === req.user.id) return res.status(400).json({ error: 'مش هتبعت هدية لنفسك' });
+  if (!q.userById.get(to)) return res.status(404).json({ error: 'المستخدم مش موجود' });
+  if (eitherBlocked(req.user.id, to)) return res.status(403).json({ error: 'مش متاح بينكم' });
+  const balance = starBalance(req.user.id);
+  if (balance < gift.price) return res.status(400).json({ error: 'محتاج ' + gift.price + ' نجمة — عندك ' + balance });
+  const after = moveStars(req.user.id, -gift.price, 'gift', to, gift.id);
+  if (after == null) return res.status(400).json({ error: 'الرصيد مش كفاية' });
+  const message = saveMessage(req.user.id, 'dm', { dmUserId: to }, gift.emoji + ' ' + gift.name + ' — هدية (' + gift.price + ' نجمة)', null, null, null);
+  roomsFor(message).forEach(function (room) { io.to(room).emit('message:new', message); });
+  res.json({ balance: after, gift: gift, message: message });
 });
 
 /* ---------------- المحادثات ---------------- */
