@@ -144,6 +144,9 @@ if (messageColumns.indexOf('read_at') === -1) db.exec('ALTER TABLE messages ADD 
 // Thumbnail of a photo message: a small blurred copy the recipient sees before
 // they decide to download the full picture on their own connection.
 if (messageColumns.indexOf('thumb') === -1) db.exec('ALTER TABLE messages ADD COLUMN thumb TEXT');
+if (messageColumns.indexOf('whisper') === -1) db.exec('ALTER TABLE messages ADD COLUMN whisper INTEGER NOT NULL DEFAULT 0');
+if (messageColumns.indexOf('whisper_seen_at') === -1) db.exec('ALTER TABLE messages ADD COLUMN whisper_seen_at TEXT');
+if (messageColumns.indexOf('quick') === -1) db.exec('ALTER TABLE messages ADD COLUMN quick INTEGER NOT NULL DEFAULT 0');
 db.exec('CREATE INDEX IF NOT EXISTS idx_messages_unread ON messages (dm_user_id, sender_id, read_at)');
 if (conversationColumns.indexOf('username') === -1) db.exec('ALTER TABLE conversations ADD COLUMN username TEXT');
 if (conversationColumns.indexOf('invite_token') === -1) db.exec('ALTER TABLE conversations ADD COLUMN invite_token TEXT');
@@ -866,17 +869,22 @@ function replyView(id) {
 
 function serializeMessage(row) {
   const sender = q.userById.get(row.sender_id);
+  const whisperGone = !!row.whisper && !!row.whisper_seen_at;
   return {
     id: row.id,
     scope: row.scope,
     conversationId: row.conversation_id,
     dmUserId: row.dm_user_id,
-    body: row.body,
+    body: whisperGone ? '' : row.body,
     image: row.image || null,
     thumb: row.thumb || null,
     created_at: row.created_at,
     from: sender ? withDecor({ id: sender.id, username: sender.username, display_name: sender.display_name || sender.username, avatar: sender.avatar || null, verified: !!sender.verified, verified_until: sender.verified_until || null, last_seen: sender.last_seen || null }) : { id: row.sender_id, username: '؟' },
     audio: row.audio || null,
+    // همسة: بتختفي بعد أول قراءة، فالنص بيرجع فاضي بعد كده.
+    whisper: !!row.whisper,
+    whisperRead: !!row.whisper_seen_at,
+    quick: !!row.quick,
     deliveredAt: row.delivered_at || null,
     readAt: row.read_at || null,
     deleted: !!row.deleted,
@@ -1969,7 +1977,7 @@ function canPost(userId, scope, id) {
   return { error: 'نوع الرسالة غلط' };
 }
 
-function saveMessage(userId, scope, target, body, image, replyTo, audio, thumb) {
+function saveMessage(userId, scope, target, body, image, replyTo, audio, thumb, whisper, quick) {
   const now = new Date().toISOString();
   const pic = image || null;
   const th = thumb || null;
@@ -1983,12 +1991,18 @@ function saveMessage(userId, scope, target, body, image, replyTo, audio, thumb) 
   } else {
     info = q.insertMessage.run(scope, target.conversationId || null, target.dmUserId || null, userId, body, pic, th, now);
   }
+  const newId = Number(info.lastInsertRowid);
+  if (whisper || quick) {
+    try {
+      db.prepare('UPDATE messages SET whisper = ?, quick = ? WHERE id = ?').run(whisper ? 1 : 0, quick ? 1 : 0, newId);
+    } catch (e) {}
+  }
   try {
     q.bumpMessages.run(userId);
     addUserEvent(userId, 'first_message', '1');
     addXp(userId, XP_MESSAGE);
   } catch (e) {}
-  return serializeMessage(q.messageById.get(Number(info.lastInsertRowid)));
+  return serializeMessage(q.messageById.get(newId));
 }
 
 function saveAudioDataUrl(dataUrl) {
@@ -2170,7 +2184,9 @@ app.post('/api/messages', requireUser, (req, res) => {
       if (sameTarget) replyTo = replyId;
     }
   }
-  const message = saveMessage(req.user.id, scope, check, String((req.body && req.body.body) || '').trim(), image, replyTo, audio, thumb);
+  const whisper = !!(req.body && req.body.whisper) && !audio && !image;
+  const quick = !!(req.body && req.body.quick) && !!audio;
+  const message = saveMessage(req.user.id, scope, check, String((req.body && req.body.body) || '').trim(), image, replyTo, audio, thumb, whisper, quick);
   roomsFor(message).forEach(function (room) { io.to(room).emit('message:new', message); });
   // في الخاص: الطرف اللي بعت بيستنى رد، واللي رد بيقفل التذكير اللي عليه.
   if (scope === 'dm' && check.dmUserId) {
@@ -2178,6 +2194,84 @@ app.post('/api/messages', requireUser, (req, res) => {
     noteReply(req.user.id, check.dmUserId, message.id);
   }
   res.json({ message });
+});
+
+/* ---------------- تفاصيل الشخصية: ستريك، وحشتك، كلمة اليوم، همسة ---------------- */
+
+// عدّاد الأيام المتتالية بيني وبين الطرف التاني في الخاص.
+app.get('/api/chat/streak', requireUser, (req, res) => {
+  const peer = Number(req.query.id || 0) || 0;
+  if (!peer) return res.json({ days: 0 });
+  const rows = db.prepare(
+    "SELECT DISTINCT substr(created_at, 1, 10) AS d FROM messages " +
+    "WHERE scope = 'dm' AND deleted = 0 AND " +
+    "((sender_id = ? AND dm_user_id = ?) OR (sender_id = ? AND dm_user_id = ?)) " +
+    "AND created_at >= ? ORDER BY d DESC LIMIT 400"
+  ).all(req.user.id, peer, peer, req.user.id, new Date(Date.now() - 120 * 86400000).toISOString());
+  const have = new Set(rows.map(function (r) { return r.d; }));
+  const today = new Date().toISOString().slice(0, 10);
+  const yesterday = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+  let cursor = have.has(today) ? today : (have.has(yesterday) ? yesterday : null);
+  let days = 0;
+  while (cursor && have.has(cursor) && days < 400) {
+    days++;
+    const d = new Date(cursor + 'T00:00:00Z');
+    d.setUTCDate(d.getUTCDate() - 1);
+    cursor = d.toISOString().slice(0, 10);
+  }
+  res.json({ days: days });
+});
+
+// «وحشتك؟»: لو الطرف التاني ساكت ٧ أيام أو أكتر.
+app.get('/api/chat/nudge', requireUser, (req, res) => {
+  const peer = Number(req.query.id || 0) || 0;
+  if (!peer) return res.json({ nudge: null });
+  const row = db.prepare(
+    "SELECT MAX(created_at) AS last FROM messages WHERE scope = 'dm' AND sender_id = ? AND dm_user_id = ? AND deleted = 0"
+  ).get(peer, req.user.id);
+  if (!row || !row.last) return res.json({ nudge: null });
+  const days = Math.floor((Date.now() - Date.parse(row.last)) / 86400000);
+  if (!Number.isFinite(days) || days < 7) return res.json({ nudge: null });
+  res.json({ nudge: { days: days, peerLastAt: row.last } });
+});
+
+// كلمة اليوم: كلمة عربية ومعناها، بتتغير كل يوم.
+const DAILY_WORDS = [
+  { w: 'سَمَر', m: 'حديث الليل مع اللي بتحبهم' },
+  { w: 'طُمَأنينة', m: 'إن القلب يبقى ساكن' },
+  { w: 'وِنس', m: 'الونس هو اللي يخلي الوحدة تخف' },
+  { w: 'صَفاء', m: 'نقاء القلب من غير حساب' },
+  { w: 'عِشرة', m: 'سنين بتخلي الغريب قريب' },
+  { w: 'شَوق', m: 'إن القلب يسبق الكلام' },
+  { w: 'رِضا', m: 'ترضى وتكمّل من غير وجع' },
+  { w: 'أُنسة', m: 'خفة القلب لما حد يبقى موجود' },
+  { w: 'سَكينة', m: 'هدوء جوه الضلمة' },
+  { w: 'كَرَم', m: 'تعطي من غير ما تفتكر' },
+  { w: 'هَنا', m: 'سعادة صغيرة تكفي اليوم' },
+  { w: 'صِدق', m: 'تقول اللي جواك من غير قناع' },
+  { w: 'أمان', m: 'إنك مطمن على اللي بتحبه' },
+  { w: 'لَمّة', m: 'قعدة الناس اللي بتحبها' },
+];
+
+app.get('/api/word', requireUser, (req, res) => {
+  const day = Math.floor(Date.now() / 86400000);
+  const it = DAILY_WORDS[day % DAILY_WORDS.length];
+  res.json({ word: it.w, meaning: it.m, day: day });
+});
+
+// همسة: المستقبِل بس اللي بيقفلها، وبعدها النص بيتشال من السيرفر.
+app.post('/api/messages/:id/whisper-open', requireUser, (req, res) => {
+  const id = Number(req.params.id) || 0;
+  const row = q.messageById.get(id);
+  if (!row || !row.whisper) return res.status(404).json({ error: 'الهمسة مش موجودة' });
+  if (row.sender_id === req.user.id) return res.json({ ok: true });
+  if (row.whisper_seen_at) return res.json({ ok: true });
+  db.prepare("UPDATE messages SET whisper_seen_at = ?, body = '' WHERE id = ?").run(new Date().toISOString(), id);
+  try {
+    io.to('u:' + row.sender_id).emit('message:whisper', { id: id });
+    io.to('u:' + req.user.id).emit('message:whisper', { id: id });
+  } catch (e) {}
+  res.json({ ok: true });
 });
 
 /* ---------------- جدولة الرسائل ---------------- */
