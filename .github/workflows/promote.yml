@@ -1,13 +1,15 @@
 name: Promote uploaded APK to the fixed download link
 
-# جيت-هَب بيسمّي أي تحميل متكرر "arabchat-latest (N).apk"، فالوظيفة دي بتنسخ أحدث
-# نسخة مرفوعة (أكبر من 1MB) على الاسم الثابت arabchat-latest.apk بعد كل رفع،
-# فاللينك الثابت يفضل محدّث من غير أي خطوة يدوية.
+# جيت-هَب بيسمّي أي تحميل متكرر "arabchat-latest (N).apk"، وإحنا ساعات بنرفع
+# "arabchat-latest-<versionCode>.apk" — الوظيفة دي بتنسخ أحدث نسخة مرفوعة (أكبر
+# من 1MB) على الاسم الثابت arabchat-latest.apk بعد كل رفع، فاللينك الثابت يفضل
+# محدّث من غير أي خطوة يدوية.
 on:
   push:
     branches: [main]
     paths:
       - 'public/arabchat-latest*.apk'
+      - '.github/workflows/promote.yml'
   workflow_dispatch:
 
 permissions:
@@ -30,6 +32,7 @@ jobs:
             base=$(basename "$f")
             n=0
             if [[ "$base" =~ ^arabchat-latest\ \(([0-9]+)\)\.apk$ ]]; then n=${BASH_REMATCH[1]}; fi
+            if [[ "$base" =~ ^arabchat-latest-([0-9]+)\.apk$ ]]; then n=${BASH_REMATCH[1]}; fi
             if [ "$n" -ge "$bestn" ]; then bestn=$n; best=$f; fi
           done
           if [ -z "$best" ]; then echo "no uploaded apk found"; exit 0; fi
