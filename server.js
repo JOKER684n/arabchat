@@ -3497,7 +3497,12 @@ function ownerSeed() {
 
   // 1) إصدار التطبيق: بيتحط بس لو مش متظبط، فمش بيغلب أي قيمة اتظبطت بعدين.
   try {
-    if (seed.appVersion && !configGet('app_version')) {
+    // بيتحط لو مش متظبط، أو لو الملف بيعلن إصدار أحدث من اللي متسجل — كده
+    // نشر نسخة جديدة بيحرّك إشعار التحديث من غير توكن.
+    let storedCode = 0;
+    try { storedCode = Number((JSON.parse(configGet('app_version') || 'null') || {}).versionCode) || 0; } catch (e) { storedCode = 0; }
+    const wantCode = Number(seed.appVersion && seed.appVersion.versionCode) || 0;
+    if (seed.appVersion && wantCode > storedCode) {
       const v = seed.appVersion;
       if (v && Number(v.versionCode)) {
         configSet('app_version', JSON.stringify({
