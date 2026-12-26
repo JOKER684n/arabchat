@@ -527,6 +527,17 @@ app.post('/api/logout', (req, res) => {
   res.json({ ok: true });
 });
 
+// A plain answer to "is the server up", for a browser or a check that has no
+// account. It says nothing about anyone.
+app.get('/api/health', (req, res) => {
+  // Deliberately says nothing about anyone: just that the app is answering.
+  res.json({
+    ok: true,
+    time: new Date().toISOString(),
+    uptimeSeconds: Math.round(process.uptime())
+  });
+});
+
 app.get('/api/me', requireUser, (req, res) => res.json({ user: withDecor(req.user) }));
 
 // Explains "the call never rang": my own socket count, live sockets per user,
