@@ -1,76 +1,76 @@
 name: Build native APK
 
 on:
- push:
- branches: [main]
- paths:
- - 'native-src*.gz'
- - '.github/workflows/build.yml'
- workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'native-src.tar.gz'
+      - 'native-src*.gz'
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
 
 permissions:
- contents: write
+  contents: write
 
 jobs:
- build:
- runs-on: ubuntu-latest
- steps:
- - uses: actions/checkout@v4
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
 
- - uses: actions/setup-java@v4
- with:
- distribution: temurin
- java-version: '17'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
 
- - name: Extract native source
- run: |
- # رفع الويب بيعيد تسمية أي ملف موجود لـ "native-src.tar (N).gz"، فبناخد الأحدث
- # بالأسماء اللي بتطابق النمط بدل ما نفترض اسم واحد ثابت.
- mkdir -p native
- src="$(ls -1t native-src*.gz | head -1)"
- echo "source: $src"
- tar xzf "$src" -C native
- ls native
+      - name: Extract native source
+        run: |
+          mkdir -p native
+          # رفع الويب بيكسر الاسم (native-src.tar (N).gz)، فبنجيب الأحدث.
+          src=$(ls -t native-src*.gz native-src.tar.gz 2>/dev/null | head -1)
+          echo "source: $src"
+          tar xzf "$src" -C native
+          ls native
 
- - uses: subosito/flutter-action@v2
- with:
- flutter-version: '3.50.4'
- channel: stable
- cache: true
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.4'
+          channel: stable
+          cache: true
 
- - name: Versions
- run: |
- flutter --version
- java -version
+      - name: Versions
+        run: |
+          flutter --version
+          java -version
 
- - name: Dependencies
- working-directory: native
- run: flutter pub get
+      - name: Dependencies
+        working-directory: native
+        run: flutter pub get
 
- - name: Build release APK (unsigned)
- working-directory: native
- run: flutter build apk --release --target-platform android-arm64
+      - name: Build release APK (unsigned)
+        working-directory: native
+        run: flutter build apk --release --target-platform android-arm64
 
- - name: Collect APK
- run: |
- ls -la native/build/app/outputs/flutter-apk/
- cp native/build/app/outputs/flutter-apk/*.apk ./arabchat-${{ github.run_number }}.apk
- sha256sum ./arabchat-${{ github.run_number }}.apk
+      - name: Collect main APK
+        run: |
+          ls -la native/build/app/outputs/flutter-apk/
+          cp native/build/app/outputs/flutter-apk/*.apk ./arabchat-${{ github.run_number }}.apk
+          sha256sum ./arabchat-${{ github.run_number }}.apk
 
- # The side-by-side test app: own applicationId, own data, label "ArabChat Test".
- # It exists only in this workflow, never in the normal release path.
- - name: Build test-variant APK (unsigned)
- run: |
- echo "testVariant=true" >> native/android/gradle.properties
- cd native && flutter build apk --release --target-platform android-arm64
- cp build/app/outputs/flutter-apk/app-release.apk ../arabchat-test-${{ github.run_number }}.apk
- sha256sum ../arabchat-test-${{ github.run_number }}.apk
+      - name: Build test-variant APK (unsigned)
+        working-directory: native
+        run: flutter build apk --release --target-platform android-arm64 -PtestVariant=true
 
- - name: Publish APK as release asset
- uses: softprops/action-gh-release@v2
- with:
- tag_name: build-${{ github.run_number }}
- name: build-${{ github.run_number }}
- files: |
- arabchat-${{ github.run_number }}.apk
- arabchat-test-${{ github.run_number }}.apk
+      - name: Collect test APK
+        run: |
+          cp native/build/app/outputs/flutter-apk/*.apk ./arabchat-test-${{ github.run_number }}.apk
+          sha256sum ./arabchat-test-${{ github.run_number }}.apk
+
+      - name: Publish APKs as release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: build-${{ github.run_number }}
+          files: |
+            arabchat-${{ github.run_number }}.apk
+            arabchat-test-${{ github.run_number }}.apk
