@@ -358,6 +358,13 @@ db.exec(`
 `);
 
 // إطارات المناسبات (بند 28): صف لكل (حساب، إطار) خده في موسمه.
+// توثيق القنوات (بند 29): شارة «قناة رسمية» بتتمنح من الإدارة بس، مش بتتباع
+// ومش صاحب القناة اللي بيحطها لنفسه. منفصلة عن توثيق الحساب العادي.
+db.exec(`CREATE TABLE IF NOT EXISTS channel_official (
+  conversation_id INTEGER PRIMARY KEY REFERENCES conversations(id),
+  granted_at TEXT NOT NULL,
+  note TEXT
+)`);
 db.exec(`CREATE TABLE IF NOT EXISTS frame_claims (
   user_id INTEGER NOT NULL REFERENCES users(id),
   frame TEXT NOT NULL,
@@ -512,6 +519,9 @@ const q = {
   clearReaction: db.prepare('DELETE FROM reactions WHERE message_id = ? AND user_id = ?'),
   msgPref: db.prepare('SELECT msg_from AS value FROM users WHERE id = ?'),
   getDecoration: db.prepare('SELECT title, frame, name_color, badge FROM decorations WHERE user_id = ?'),
+  channelOfficial: db.prepare('SELECT conversation_id, granted_at, note FROM channel_official WHERE conversation_id = ?'),
+  channelOfficialSet: db.prepare('INSERT INTO channel_official (conversation_id, granted_at, note) VALUES (?, ?, ?) ON CONFLICT(conversation_id) DO UPDATE SET granted_at = excluded.granted_at, note = excluded.note'),
+  channelOfficialClear: db.prepare('DELETE FROM channel_official WHERE conversation_id = ?'),
   claimFrame: db.prepare('INSERT OR IGNORE INTO frame_claims (user_id, frame, claimed_at) VALUES (?, ?, ?)'),
   myFrameClaims: db.prepare('SELECT frame, claimed_at FROM frame_claims WHERE user_id = ?'),
   hasFrameClaim: db.prepare('SELECT 1 AS ok FROM frame_claims WHERE user_id = ? AND frame = ?'),
@@ -1234,7 +1244,8 @@ function directoryChannelView(row, viewerId) {
     description: row.description || null,
     owner_id: row.owner_id,
     member_count: row.member_count || 0,
-    joined: joined
+    joined: joined,
+    official: !!q.channelOfficial.get(row.id)
   };
 }
 
@@ -2598,6 +2609,8 @@ function conversationView(row) {
     createdAt: row.created_at || null,
     postCount: q.conversationPostCount.get(row.id).n,
     locked: !!row.locked,
+    // شارة القناة الرسمية: منحة إدارية، وبتظهر لكل اللي بيشوف القناة.
+    official: row.type === 'channel' && !!q.channelOfficial.get(row.id),
     members: members.map(withDecor),
     role: row.role
   };
@@ -3294,6 +3307,25 @@ function effectiveSeason(now) {
   if (!s) return null;
   return { id: s.id, endsAt: seasonEnd(now, s), forced: false };
 }
+
+// توثيق القنوات (بند 29): الإدارة بتمنح شارة «قناة رسمية» أو بتشيلها. مفيش
+// مسار شراء، وصاحب القناة نفسه مش بيقدر يمنحها لنفسه.
+app.post('/api/admin/channels/:id/official', optionalUser, (req, res) => {
+  const token = process.env.APK_TOKEN || '';
+  const byToken = !!token && String(req.headers['x-apk-token'] || '') === token;
+  if (!byToken && !(req.user && isOwnerAccount(req.user))) return res.status(403).json({ error: 'forbidden' });
+  const id = Number(req.params.id) || 0;
+  const conv = q.conversationById.get(id);
+  if (!conv || conv.type !== 'channel') return res.status(404).json({ error: 'القناة مش موجودة' });
+  const on = !(req.body && req.body.on === false);
+  if (!on) {
+    q.channelOfficialClear.run(id);
+    return res.json({ ok: true, id: id, official: false });
+  }
+  const note = cleanText((req.body && req.body.note) || '', 80) || null;
+  q.channelOfficialSet.run(id, new Date().toISOString(), note);
+  res.json({ ok: true, id: id, official: true });
+});
 
 // إطارات المناسبات: اللي شغّال دلوقتي، وآخر يوم فيه، واللي الحساب خده خلاص.
 app.get('/api/frames/occasion', requireUser, (req, res) => {
