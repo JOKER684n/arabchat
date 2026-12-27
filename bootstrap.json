@@ -19,9 +19,9 @@
     "maxAccounts": 3
   },
   "appVersion": {
-    "versionCode": 127,
-    "versionName": "3.0.114",
+    "versionCode": 128,
+    "versionName": "3.0.115",
     "url": "https://arab-chat.song-dev.my.id/arabchat-latest.apk",
-    "notes": "كارت الهدية في المحادثة: شكل مميز للهدية بلونها بدل سطر نص"
+    "notes": "فواصل قائمة المحادثات: خط بنفسجي رفيع بلمعة في النص بين كل محادثة والتانية"
   }
 }
