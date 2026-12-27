@@ -19,9 +19,9 @@
     "maxAccounts": 3
   },
   "appVersion": {
-    "versionCode": 130,
-    "versionName": "3.0.117",
+    "versionCode": 131,
+    "versionName": "3.0.118",
     "url": "https://arab-chat.song-dev.my.id/arabchat-latest.apk",
-    "notes": "أدوات الكرييتور: أرقام القناة لصاحبها — مشتركين، مشاهدين، قراء، منشورات، وتفاعل"
+    "notes": "البحث الذكي: أي كلمة في رسايلك وقنواتك — وسط الكلمة، من غير همزات، ومعاه البحث في القنوات"
   }
 }
