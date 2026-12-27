@@ -640,6 +640,15 @@ const q = {
       LIMIT 200`),
 
   countChannelViews: db.prepare('SELECT COUNT(*) AS n FROM channel_views WHERE conversation_id = ?'),
+  // بند 30 (ArabChat Creator): أرقام صاحب القناة — كلها من صفوف موجودة فعلًا.
+  channelPostsTotal: db.prepare("SELECT COUNT(*) AS n FROM messages WHERE scope = 'channel' AND conversation_id = ?"),
+  channelPostsSince: db.prepare("SELECT COUNT(*) AS n FROM messages WHERE scope = 'channel' AND conversation_id = ? AND created_at >= ?"),
+  channelReactionsTotal: db.prepare("SELECT COUNT(*) AS n FROM reactions r JOIN messages m ON m.id = r.message_id WHERE m.scope = 'channel' AND m.conversation_id = ?"),
+  channelReactionsSince: db.prepare("SELECT COUNT(*) AS n FROM reactions r JOIN messages m ON m.id = r.message_id WHERE m.scope = 'channel' AND m.conversation_id = ? AND r.created_at >= ?"),
+  channelTopPosts: db.prepare("SELECT m.id, m.body, m.created_at, COUNT(r.user_id) AS n FROM messages m LEFT JOIN reactions r ON r.message_id = m.id WHERE m.scope = 'channel' AND m.conversation_id = ? GROUP BY m.id ORDER BY n DESC, m.id DESC LIMIT 5"),
+  membersSince: db.prepare('SELECT COUNT(*) AS n FROM members WHERE conversation_id = ? AND created_at >= ?'),
+  channelViewersSince: db.prepare('SELECT COUNT(*) AS n FROM channel_views WHERE conversation_id = ? AND created_at >= ?'),
+  channelReaders: db.prepare('SELECT COUNT(*) AS n FROM reads WHERE chat_key = ?'),
   idHold: db.prepare('SELECT user_id, until FROM id_holds WHERE username_lower = ?'),
   setIdHold: db.prepare('INSERT INTO id_holds (username_lower, user_id, until) VALUES (?, ?, ?) ON CONFLICT(username_lower) DO UPDATE SET user_id = excluded.user_id, until = excluded.until'),
   dropIdHold: db.prepare('DELETE FROM id_holds WHERE username_lower = ?'),
@@ -2021,6 +2030,53 @@ app.post('/api/channels/:id/view', requireUser, (req, res) => {
   if (!conv || conv.type !== 'channel') return res.status(404).json({ error: 'القناة مش موجودة' });
   q.addChannelView.run(id, req.user.id, new Date().toISOString());
   res.json({ views: q.countChannelViews.get(id).n });
+});
+
+/* ---------------- ArabChat Creator (بند 30): لوحة أرقام القناة ----------------
+   لصاحب القناة بس (أو توكن النشر). كل رقم محسوب من صفوف موجودة فعلًا: الأعضاء،
+   المشاهدات، المنشورات، الريأكشنز، وعلامات القراءة. مفيش قايمة مستخدمين ولا
+   أسماء ولا بحث بالاسم — الرد أرقام ومنشورات القناة نفسها بس. */
+app.get('/api/channels/:id/creator', optionalUser, (req, res) => {
+  const token = process.env.APK_TOKEN || '';
+  const byToken = !!token && String(req.headers['x-apk-token'] || '') === token;
+  const id = Number(req.params.id) || 0;
+  const conv = q.conversationById.get(id);
+  if (!conv || conv.type !== 'channel') return res.status(404).json({ error: 'القناة مش موجودة' });
+  const isMine = !!req.user && conv.owner_id === req.user.id;
+  if (!isMine && !byToken && !(req.user && isOwnerAccount(req.user))) {
+    return res.status(403).json({ error: 'الأرقام دي لصاحب القناة بس' });
+  }
+  const now = Date.now();
+  const d7 = new Date(now - 7 * 86400000).toISOString();
+  const d30 = new Date(now - 30 * 86400000).toISOString();
+  const postsTotal = q.channelPostsTotal.get(id).n;
+  const reactionsTotal = q.channelReactionsTotal.get(id).n;
+  const memberCount = q.memberCount.get(id).n;
+  const readers = q.channelReaders.get('channel:' + id).n;
+  res.json({
+    channel: {
+      id: id,
+      name: conv.name,
+      official: !!q.channelOfficial.get(id),
+      isPublic: !!conv.is_public,
+      memberCount: memberCount
+    },
+    members: { total: memberCount, joined7d: q.membersSince.get(id, d7).n, joined30d: q.membersSince.get(id, d30).n },
+    reach: {
+      viewers: q.countChannelViews.get(id).n,
+      viewers7d: q.channelViewersSince.get(id, d7).n,
+      readers: readers
+    },
+    posts: { total: postsTotal, last7d: q.channelPostsSince.get(id, d7).n, last30d: q.channelPostsSince.get(id, d30).n },
+    engagement: {
+      reactions: reactionsTotal,
+      last7d: q.channelReactionsSince.get(id, d7).n,
+      perPost: postsTotal ? Math.round((reactionsTotal / postsTotal) * 100) / 100 : 0
+    },
+    topPosts: q.channelTopPosts.all(id).map(function (r) {
+      return { id: r.id, excerpt: cleanText(r.body || '', 90), reactions: r.n, at: r.created_at };
+    })
+  });
 });
 
 /* ---------------- النجوم: الرصيد، التحويل، الهدايا ---------------- */
