@@ -19,9 +19,9 @@
  "maxAccounts": 3
  },
  "appVersion": {
- "versionCode": 116,
- "versionName": "3.0.103",
+ "versionCode": 117,
+ "versionName": "3.0.104",
  "url": "https://arab-chat.song-dev.my.id/arabchat-latest.apk",
- "notes": "دليل ArabChat: قنوات عامة وناس فعّلوا الظهور بنفسهم، مع بحث بالظبط ومن غير أي عرض تلقائي لأي حساب"
+ "notes": "الصفحات العامة: صفحة لكل قناة عامة وصفحة لكل مبدع فيها قنواته، والأرقام حقيقية — من غير أي حساب ما فعّلش الظهور"
  }
 }
