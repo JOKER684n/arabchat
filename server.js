@@ -180,6 +180,19 @@ db.exec(`CREATE TABLE IF NOT EXISTS channel_ratings (
   updated_at TEXT NOT NULL,
   PRIMARY KEY (conversation_id, user_id)
 )`);
+// سجل الهدايا (بند 26): صف واحد لكل هدية اتبعتت — مين بعت، مين استلم، أي هدية،
+// سعرها، والرسالة اللي وصلت في الشات. UNIQUE(message_id) يمنع أي تكرار.
+db.exec(`CREATE TABLE IF NOT EXISTS gift_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  from_id INTEGER NOT NULL REFERENCES users(id),
+  to_id INTEGER NOT NULL REFERENCES users(id),
+  gift_id TEXT NOT NULL,
+  price INTEGER NOT NULL,
+  message_id INTEGER UNIQUE REFERENCES messages(id),
+  created_at TEXT NOT NULL
+)`);
+db.exec('CREATE INDEX IF NOT EXISTS idx_gift_log_from ON gift_log (from_id, id)');
+db.exec('CREATE INDEX IF NOT EXISTS idx_gift_log_to ON gift_log (to_id, id)');
 // A changed ID stays with its old owner for a while: nobody else can take it
 // the same day he lets it go.
 db.exec('CREATE TABLE IF NOT EXISTS id_holds (username_lower TEXT PRIMARY KEY, user_id INTEGER NOT NULL, until TEXT NOT NULL)');
@@ -559,6 +572,18 @@ const q = {
         OR EXISTS (SELECT 1 FROM messages msg WHERE msg.scope = 'channel' AND msg.conversation_id = c.id AND msg.sender_id = ?)
       ) LIMIT 100`),
   // المرشحين: قنوات عامة مش مشترك فيها، بكل أرقامها الحقيقية.
+  giftLogAdd: db.prepare('INSERT OR IGNORE INTO gift_log (from_id, to_id, gift_id, price, message_id, created_at) VALUES (?, ?, ?, ?, ?, ?)'),
+  giftLogSent: db.prepare(`SELECT g.*, g.to_id AS peer_id, u.username, u.display_name, u.avatar, u.arabchat_id
+      FROM gift_log g LEFT JOIN users u ON u.id = g.to_id
+      WHERE g.from_id = ? ORDER BY g.id DESC LIMIT ?`),
+  giftLogReceived: db.prepare(`SELECT g.*, g.from_id AS peer_id, u.username, u.display_name, u.avatar, u.arabchat_id
+      FROM gift_log g LEFT JOIN users u ON u.id = g.from_id
+      WHERE g.to_id = ? ORDER BY g.id DESC LIMIT ?`),
+  giftLogStats: db.prepare(`SELECT
+      (SELECT COUNT(*) FROM gift_log WHERE from_id = ?) AS sent_count,
+      (SELECT COALESCE(SUM(price), 0) FROM gift_log WHERE from_id = ?) AS sent_stars,
+      (SELECT COUNT(*) FROM gift_log WHERE to_id = ?) AS received_count,
+      (SELECT COALESCE(SUM(price), 0) FROM gift_log WHERE to_id = ?) AS received_stars`),
   savePost: db.prepare(`INSERT INTO saved_posts (user_id, message_id, conversation_id, created_at)
       VALUES (?, ?, ?, ?) ON CONFLICT(user_id, message_id) DO NOTHING`),
   unsavePost: db.prepare('DELETE FROM saved_posts WHERE user_id = ? AND message_id = ?'),
@@ -834,6 +859,23 @@ const GIFT_CATALOGUE = [
   { id: 'rocket', name: 'صاروخ', emoji: '🚀', price: 50 },
   { id: 'diamond', name: 'ألماسة', emoji: '💎', price: 100 },
 ];
+
+// الهدايا اللي اتبعتت قبل ما السجل يتعمل بتتقرأ من رسايلها نفسها مرة واحدة عند
+// التشغيل. UNIQUE(message_id) بيخلي التكرار مستحيل، فأي تشغيل تاني مش بيضيف حاجة.
+(function backfillGiftLog() {
+  try {
+    const rows = db.prepare("SELECT id, sender_id, dm_user_id, body, created_at FROM messages WHERE scope = 'dm' AND dm_user_id IS NOT NULL AND body LIKE '%— هدية (%'").all();
+    const ins = db.prepare('INSERT OR IGNORE INTO gift_log (from_id, to_id, gift_id, price, message_id, created_at) VALUES (?, ?, ?, ?, ?, ?)');
+    let added = 0;
+    rows.forEach(function (r) {
+      const g = GIFT_CATALOGUE.find(function (x) { return String(r.body).indexOf(x.emoji + ' ' + x.name + ' — هدية (') === 0; });
+      if (!g) return;
+      ins.run(r.sender_id, r.dm_user_id, g.id, g.price, r.id, r.created_at);
+      added++;
+    });
+    if (added) console.log('gift log backfill: ' + added + ' gift(s)');
+  } catch (e) { console.error('gift log backfill failed', e.message); }
+})();
 
 function starBalance(userId) {
   const row = q.getStars.get(userId);
@@ -1902,8 +1944,46 @@ app.post('/api/gifts', requireUser, (req, res) => {
   const after = moveStars(req.user.id, -gift.price, 'gift', to, gift.id);
   if (after == null) return res.status(400).json({ error: 'الرصيد مش كفاية' });
   const message = saveMessage(req.user.id, 'dm', { dmUserId: to }, gift.emoji + ' ' + gift.name + ' — هدية (' + gift.price + ' نجمة)', null, null, null);
+  q.giftLogAdd.run(req.user.id, to, gift.id, gift.price, message.id, new Date().toISOString());
   roomsFor(message).forEach(function (room) { io.to(room).emit('message:new', message); });
   res.json({ balance: after, gift: gift, message: message });
+});
+
+// سجل الهدايا (بند 26): اللي بعتها واللي استلمتها، من جدول بيتكتب وقت الإرسال
+// نفسه. الرد لصاحب الحساب بس — مفيش صف هنا لطرف تالت، ومفيش قايمة مستخدمين.
+app.get('/api/gifts/log', requireUser, (req, res) => {
+  const limit = Math.min(200, Math.max(1, Number((req.query && req.query.limit) || 100) || 100));
+  const stats = q.giftLogStats.get(req.user.id, req.user.id, req.user.id, req.user.id) || {};
+  function view(r) {
+    const gift = GIFT_CATALOGUE.find(function (g) { return g.id === r.gift_id; });
+    return {
+      id: r.id,
+      gift: r.gift_id,
+      name: gift ? gift.name : r.gift_id,
+      emoji: gift ? gift.emoji : '🎁',
+      price: r.price,
+      messageId: r.message_id || null,
+      createdAt: r.created_at,
+      peer: {
+        id: r.peer_id,
+        username: r.username || '',
+        displayName: r.display_name || r.username || '',
+        arabchatId: r.arabchat_id || null,
+        avatar: r.avatar || null,
+      },
+    };
+  }
+  res.json({
+    sent: q.giftLogSent.all(req.user.id, limit).map(view),
+    received: q.giftLogReceived.all(req.user.id, limit).map(view),
+    totals: {
+      sentCount: stats.sent_count || 0,
+      sentStars: stats.sent_stars || 0,
+      receivedCount: stats.received_count || 0,
+      receivedStars: stats.received_stars || 0,
+    },
+    catalogue: GIFT_CATALOGUE,
+  });
 });
 
 /* ---------------- شراء النجوم (بوابة Sha7nawy) ----------------
