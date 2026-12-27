@@ -19,9 +19,9 @@
     "maxAccounts": 3
   },
   "appVersion": {
-    "versionCode": 131,
-    "versionName": "3.0.118",
+    "versionCode": 132,
+    "versionName": "3.0.119",
     "url": "https://arab-chat.song-dev.my.id/arabchat-latest.apk",
-    "notes": "البحث الذكي: أي كلمة في رسايلك وقنواتك — وسط الكلمة، من غير همزات، ومعاه البحث في القنوات"
+    "notes": "وقت المكالمات في الإحصائيات: عدد المكالمات ومجموع مدتها بيتسجلوا على السيرفر"
   }
 }
