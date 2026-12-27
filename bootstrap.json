@@ -19,9 +19,9 @@
     "maxAccounts": 3
   },
   "appVersion": {
-    "versionCode": 125,
-    "versionName": "3.0.112",
+    "versionCode": 126,
+    "versionName": "3.0.113",
     "url": "https://arab-chat.song-dev.my.id/arabchat-latest.apk",
-    "notes": "المظهر الموسمي: شريط صغير بيتغير لوحده في رمضان والعيدين ورأس السنة"
+    "notes": "إطارات المناسبات: إطار لكل عيد ورمضان ورأس السنة، بيتاخد مجانًا في موسمه وبيفضل معاك"
   }
 }
