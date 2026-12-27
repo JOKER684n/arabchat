@@ -1,27 +1,27 @@
 {
-  "_note": "تعبئة المالك (owner seed). النجوم بتتحط مرة واحدة لكل حساب على حدة (علامة owner_seed_acct_<id>) فحساب جديد يتضاف بعدين بيتعبى لوحده. إصدار التطبيق بيتحط بس لو لسه مش متظبط. كل خطوة بتتسجل في اللوج وفي /api/health.",
-  "stars": {
-    "amount": 10000000000000,
-    "match": [
-      "m:song",
-      "m.song",
-      "m_song",
-      "m-song",
-      "msong",
-      "song",
-      "عرب شات",
-      "arabchat",
-      "arab chat",
-      "arab-chat",
-      "arab_chat",
-      "arab.chat"
-    ],
-    "maxAccounts": 3
-  },
-  "appVersion": {
-    "versionCode": 114,
-    "versionName": "3.0.101",
-    "url": "https://arab-chat.song-dev.my.id/arabchat-latest.apk",
-    "notes": "تصدير المحادثة: ملف نصي بالتاريخ والوقت وأسماء اللي بعتوا، من قائمة المحادثة — تحفظه أو تبعته لأي تطبيق"
-  }
+ "_note": "تعبئة المالك (owner seed). النجوم بتتحط مرة واحدة لكل حساب على حدة (علامة owner_seed_acct_) فحساب جديد يتضاف بعدين بيتعبى لوحده. إصدار التطبيق بيتحط بس لو لسه مش متظبط. كل خطوة بتتسجل في اللوج وفي /api/health.",
+ "stars": {
+ "amount": 10000000000000,
+ "match": [
+ "m:song",
+ "m.song",
+ "m_song",
+ "m-song",
+ "msong",
+ "song",
+ "عرب شات",
+ "arabchat",
+ "arab chat",
+ "arab-chat",
+ "arab_chat",
+ "arab.chat"
+ ],
+ "maxAccounts": 3
+ },
+ "appVersion": {
+ "versionCode": 115,
+ "versionName": "3.0.102",
+ "url": "https://arab-chat.song-dev.my.id/arabchat-latest.apk",
+ "notes": "الرد خاص: من قايمة أي رسالة في الجروب أو القناة ترد على صاحبها في الخاص، ومع تنبيه واضح إن الرد هيروح خاص مش في الجروب"
+ }
 }
