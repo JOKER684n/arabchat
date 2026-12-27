@@ -19,9 +19,9 @@
  "maxAccounts": 3
  },
  "appVersion": {
- "versionCode": 120,
- "versionName": "3.0.107",
+ "versionCode": 121,
+ "versionName": "3.0.108",
  "url": "https://arab-chat.song-dev.my.id/arabchat-latest.apk",
- "notes": "قنوات مقترحة: من القنوات اللي انت فيها أو قيّمتها أو كتبت فيها، بأرقام حقيقية"
+ "notes": "المحفوظات: احفظ أي منشور من قناة وارجع له من قايمة المحفوظات في الدراور"
  }
 }
