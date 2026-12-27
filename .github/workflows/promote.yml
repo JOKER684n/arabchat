@@ -31,8 +31,9 @@ jobs:
             [ "$size" -gt 1048576 ] || continue
             base=$(basename "$f")
             n=0
-            if [[ "$base" =~ ^arabchat-latest\ \(([0-9]+)\)\.apk$ ]]; then n=${BASH_REMATCH[1]}; fi
-            if [[ "$base" =~ ^arabchat-latest-([0-9]+)\.apk$ ]]; then n=${BASH_REMATCH[1]}; fi
+            # GitHub بيسمّي التحميل المتكرر "name (N).apk"، فبنتجاهل اللاحقة دي
+            # وبنقرا رقم النسخة من الاسم نفسه مهما كان مكرر كام مرة.
+            if [[ "$base" =~ ^arabchat-latest[\ -]([0-9]+)(\ \([0-9]+\))?\.apk$ ]]; then n=${BASH_REMATCH[1]}; fi
             if [ "$n" -ge "$bestn" ]; then bestn=$n; best=$f; fi
           done
           if [ -z "$best" ]; then echo "no uploaded apk found"; exit 0; fi
