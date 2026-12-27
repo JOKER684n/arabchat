@@ -19,9 +19,9 @@
     "maxAccounts": 3
   },
   "appVersion": {
-    "versionCode": 128,
-    "versionName": "3.0.115",
+    "versionCode": 129,
+    "versionName": "3.0.116",
     "url": "https://arab-chat.song-dev.my.id/arabchat-latest.apk",
-    "notes": "فواصل قائمة المحادثات: خط بنفسجي رفيع بلمعة في النص بين كل محادثة والتانية"
+    "notes": "شارة القناة الرسمية: درع أخضر جنب اسم القناة في قايمة المحادثات وصفحة القناة والاستكشاف"
   }
 }
