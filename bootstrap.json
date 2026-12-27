@@ -19,9 +19,9 @@
  "maxAccounts": 3
  },
  "appVersion": {
- "versionCode": 122,
- "versionName": "3.0.109",
+ "versionCode": 123,
+ "versionName": "3.0.110",
  "url": "https://arab-chat.song-dev.my.id/arabchat-latest.apk",
- "notes": "الرائج: مواضيع من كلام حقيقي في القنوات العامة، مرتبة بعدد الناس مش بعدد الرسايل"
+ "notes": "مركز الإنجازات: كل إنجازاتك وشاراتك في صفحة واحدة، بأرقام حقيقية من نشاطك"
  }
 }
