@@ -19,9 +19,9 @@
     "maxAccounts": 3
   },
   "appVersion": {
-    "versionCode": 129,
-    "versionName": "3.0.116",
+    "versionCode": 130,
+    "versionName": "3.0.117",
     "url": "https://arab-chat.song-dev.my.id/arabchat-latest.apk",
-    "notes": "شارة القناة الرسمية: درع أخضر جنب اسم القناة في قايمة المحادثات وصفحة القناة والاستكشاف"
+    "notes": "أدوات الكرييتور: أرقام القناة لصاحبها — مشتركين، مشاهدين، قراء، منشورات، وتفاعل"
   }
 }
