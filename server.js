@@ -1314,6 +1314,113 @@ const ACHIEVEMENTS = [
   { id: 'saved', title: 'بتحفظ اللي يعجبك', titleEn: 'Collector', metric: 'saved', tiers: [1, 10, 50] }
 ];
 
+/* ---------------- المظهر الموسمي (بند 27) ----------------
+   موسوم واحد بس في المرة: الشكل بيتغير لوحده في المناسبات والأعياد. التاريخ
+   الهجري بيتحسب بتقويم أم القرى من Intl (مفيش مكتبة زيادة)، والمناسبات
+   الميلادية بتواريخ ثابتة. صاحب التطبيق يقدر يثبّت موسوم للتجربة من
+   /api/admin/seasonal، والرد نفسه مش فيه أي بيانات مستخدم.
+*/
+const SEASONS = [
+  { id: 'eid-adha', name: 'عيد الأضحى', message: 'عيد أضحى مبارك', accent: '#2FA36B' },
+  { id: 'eid-fitr', name: 'عيد الفطر', message: 'عيد فطر مبارك', accent: '#3FA9C9' },
+  { id: 'ramadan', name: 'رمضان', message: 'رمضان كريم', accent: '#C9A227' },
+  { id: 'mawlid', name: 'المولد النبوي', message: 'كل سنة وأنت طيب', accent: '#7A9E5B' },
+  { id: 'new-year', name: 'رأس السنة', message: 'كل سنة وأنت طيب', accent: '#E0A93B' },
+  { id: 'mothers-day', name: 'عيد الأم', message: 'كل سنة وست الحبايب طيبة', accent: '#D9537A' },
+];
+function seasonById(id) {
+  return SEASONS.find(function (s) { return s.id === id; }) || null;
+}
+// التقويم الهجري (أم القرى) لتحديد رمضان والعيدين والمولد.
+function hijriParts(date) {
+  try {
+    const f = new Intl.DateTimeFormat('en-u-ca-islamic-umalqura', {
+      timeZone: 'Africa/Cairo', day: 'numeric', month: 'numeric', year: 'numeric',
+    });
+    const out = {};
+    f.formatToParts(date).forEach(function (p) { if (p.type !== 'literal') out[p.type] = Number(p.value); });
+    return out.month ? out : null;
+  } catch (e) { return null; }
+}
+// يوم القاهرة: بنفصل الأيام بتوقيت مصر مهما كان توقيت السيرفر.
+function cairoDay(date) {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Africa/Cairo', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).format(date); // YYYY-MM-DD
+}
+function seasonFor(date) {
+  const day = cairoDay(date);
+  const md = day.slice(5);              // MM-DD
+  const h = hijriParts(date);
+  if (h) {
+    if (h.month === 12 && h.day >= 10 && h.day <= 13) return seasonById('eid-adha');
+    if (h.month === 10 && h.day >= 1 && h.day <= 3) return seasonById('eid-fitr');
+    if (h.month === 9) return seasonById('ramadan');
+    if (h.month === 3 && h.day === 12) return seasonById('mawlid');
+  }
+  if (md === '12-28' || md === '12-29' || md === '12-30' || md === '12-31' || md === '01-01' || md === '01-02') {
+    return seasonById('new-year');
+  }
+  if (md === '03-18' || md === '03-19' || md === '03-20' || md === '03-21') return seasonById('mothers-day');
+  return null;
+}
+// آخر يوم في الموسم الحالي: بنمشي لقدام لحد ما الموسوم يتغير (سقف ٤٠ يوم).
+function seasonEnd(date, season) {
+  for (let i = 1; i <= 40; i++) {
+    const d = new Date(date.getTime() + i * 86400000);
+    const s = seasonFor(d);
+    if (!s || s.id !== season.id) return cairoDay(new Date(date.getTime() + (i - 1) * 86400000));
+  }
+  return null;
+}
+function seasonalView(now) {
+  const override = configGet('seasonal_override');
+  if (override === 'off') return { active: false, override: true };
+  const forced = override ? seasonById(override) : null;
+  if (forced) {
+    return {
+      active: true,
+      id: forced.id,
+      name: forced.name,
+      message: forced.message,
+      accent: forced.accent,
+      until: null,
+      forced: true,
+    };
+  }
+  const s = seasonFor(now);
+  if (!s) return { active: false };
+  return {
+    active: true,
+    id: s.id,
+    name: s.name,
+    message: s.message,
+    accent: s.accent,
+    until: seasonEnd(now, s),
+  };
+}
+// عام عن قصد: مجرد تحية، ومفيش أي بيانات مستخدم في الرد.
+app.get('/api/seasonal', (req, res) => {
+  const raw = String((req.query && req.query.date) || '');
+  let now = new Date();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
+    const d = new Date(raw + 'T12:00:00+02:00');
+    if (!isNaN(d.getTime())) now = d;
+  }
+  res.json(seasonalView(now));
+});
+
+// تثبيت موسوم للتجربة أو إطفاؤه: نفس حماية تعبئة النجوم.
+app.post('/api/admin/seasonal', optionalUser, (req, res) => {
+  const token = process.env.APK_TOKEN || '';
+  const byToken = !!token && String(req.headers['x-apk-token'] || '') === token;
+  if (!byToken && !(req.user && isOwnerAccount(req.user))) return res.status(403).json({ error: 'forbidden' });
+  const id = String((req.body && req.body.id) || '').trim();
+  if (id && id !== 'off' && !seasonById(id)) return res.status(404).json({ error: 'no such season' });
+  configSet('seasonal_override', id);
+  res.json({ ok: true, override: id || null, seasonal: seasonalView(new Date()) });
+});
+
 app.get('/api/achievements', requireUser, (req, res) => {
   const stats = statsView(req.user.id);
   const social = socialCounts(req.user.id);
