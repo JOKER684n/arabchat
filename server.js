@@ -273,6 +273,21 @@ db.exec(`
   );
 `);
 
+// سجل المكالمات (بند 15 — مدة المكالمة): صف واحد لكل مكالمة انتهت، فيه وقت
+// القبول والانتهاء. المدة بتتحسب على السيرفر من الساعتين دول، مش من العميل.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS call_log (
+    call_id TEXT PRIMARY KEY,
+    from_id INTEGER NOT NULL REFERENCES users(id),
+    to_id INTEGER NOT NULL REFERENCES users(id),
+    started_at TEXT NOT NULL,
+    accepted_at TEXT,
+    ended_at TEXT NOT NULL,
+    seconds INTEGER NOT NULL DEFAULT 0,
+    result TEXT NOT NULL
+  );
+`);
+
 // النجوم: رصيد ودفتر حركات. كل تغيير بيتكتب في الدفتر، والرصيد بيتحسب على
 // السيرفر بس — العميل ما بيبعتش رصيد ولا بيحدد سعر.
 db.exec(`
@@ -565,6 +580,10 @@ const q = {
   addXp: db.prepare('UPDATE user_stats SET xp = xp + ? WHERE user_id = ?'),
   bumpMessages: db.prepare('UPDATE user_stats SET messages_sent = messages_sent + 1 WHERE user_id = ?'),
   bumpCalls: db.prepare('UPDATE user_stats SET calls_started = calls_started + 1 WHERE user_id = ?'),
+  logCall: db.prepare('INSERT OR IGNORE INTO call_log (call_id, from_id, to_id, started_at, accepted_at, ended_at, seconds, result) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'),
+  callTotals: db.prepare(`SELECT COUNT(*) AS calls, IFNULL(SUM(seconds), 0) AS seconds,
+      SUM(CASE WHEN accepted_at IS NOT NULL THEN 1 ELSE 0 END) AS answered
+    FROM call_log WHERE from_id = ? OR to_id = ?`),
   bumpActiveDays: db.prepare('UPDATE user_stats SET active_days = active_days + 1 WHERE user_id = ?'),
   setActiveDay: db.prepare('UPDATE user_stats SET last_active_day = ? WHERE user_id = ?'),
   markDay: db.prepare('INSERT OR IGNORE INTO active_days (user_id, day) VALUES (?, ?)'),
@@ -1048,6 +1067,11 @@ function statsView(userId) {
     const u = q.userById.get(userId);
     since = u && u.created_at ? String(u.created_at) : null;
   } catch (e) {}
+  let callTotals = { calls: 0, seconds: 0, answered: 0 };
+  try {
+    const t = q.callTotals.get(userId, userId);
+    callTotals = { calls: t.calls || 0, seconds: t.seconds || 0, answered: t.answered || 0 };
+  } catch (e) {}
   return {
     xp: xp,
     level: level,
@@ -1055,6 +1079,9 @@ function statsView(userId) {
     nextXp: next - base,
     messagesSent: row.messages_sent || 0,
     callsStarted: row.calls_started || 0,
+    calls: callTotals.calls,
+    callSeconds: callTotals.seconds,
+    callsAnswered: callTotals.answered,
     activeDays: row.active_days || 0,
     longestStreak: longestStreakOf(userId),
     since: since,
@@ -4033,6 +4060,23 @@ function otherSide(call, uid) {
   return call.from === uid ? call.to : call.from;
 }
 
+// تسجيل نهاية مكالمة في سجل المكالمات. بيتنادى من كل مسار بينهي مكالمة
+// (تعليق، رفض، مهلة، قطع اتصال). المدة من لحظة القبول، ولو ما اتقبلتش تبقى صفر.
+function recordCallEnd(call, result) {
+  if (!call || call.logged) return;
+  call.logged = true;
+  const endedAt = new Date();
+  const seconds = call.acceptedAt ? Math.max(0, Math.round((endedAt.getTime() - call.acceptedAt) / 1000)) : 0;
+  try {
+    q.logCall.run(
+      call.id, call.from, call.to,
+      new Date(call.startedAt).toISOString(),
+      call.acceptedAt ? new Date(call.acceptedAt).toISOString() : null,
+      endedAt.toISOString(), seconds, result || (call.acceptedAt ? 'ended' : 'missed')
+    );
+  } catch (e) {}
+}
+
 function sweepCalls() {
   const now = Date.now();
   for (const c of Array.from(calls.values())) {
@@ -4043,6 +4087,7 @@ function sweepCalls() {
       c.state = 'ended';
       io.to('u:' + c.from).emit('call:ended', { callId: c.id, reason: 'no-answer' });
       io.to('u:' + c.to).emit('call:ended', { callId: c.id, reason: 'missed' });
+      recordCallEnd(c, 'no-answer');
       rememberCall({ at: new Date().toISOString(), from: c.from, to: c.to, callId: c.id, result: 'no-answer' });
     } else if (c.state === 'active' && age > CALL_MAX_MS) {
       calls.delete(c.id);
@@ -4161,6 +4206,16 @@ io.on('connection', function (socket) {
     if (typeof ack === 'function') ack({ ok: true });
   });
 
+  // إنهاء مكالمة وتسجيلها: المدة من لحظة القبول لحد دلوقتي. أي مسار بينهي
+  // مكالمة (hangup / reject / مهلة / قطع اتصال) لازم يعدي من هنا.
+  function closeCall(call, result) {
+    if (!call || call.closed) return;
+    call.closed = true;
+    call.state = 'ended';
+    calls.delete(call.id);
+    recordCallEnd(call, result);
+  }
+
   socket.on('call:invite', function (payload, ack) {
     try {
       q.bumpCalls.run(socket.user.id);
@@ -4231,17 +4286,15 @@ io.on('connection', function (socket) {
     const call = calls.get(String(payload && payload.callId));
     if (!call || call.state === 'ended') return;
     if (call.to !== socket.user.id && call.from !== socket.user.id) return;
-    calls.delete(call.id);
-    call.state = 'ended';
     io.to('u:' + otherSide(call, socket.user.id)).emit('call:rejected', { callId: call.id });
+    closeCall(call, 'rejected');
   });
 
   socket.on('call:hangup', function (payload) {
     const call = calls.get(String(payload && payload.callId));
     if (!call) return;
-    calls.delete(call.id);
-    call.state = 'ended';
     io.to('u:' + otherSide(call, socket.user.id)).emit('call:ended', { callId: call.id });
+    closeCall(call, call.acceptedAt ? 'ended' : 'cancelled');
   });
 
   socket.on('call:signal', function (payload) {
@@ -4260,6 +4313,7 @@ io.on('connection', function (socket) {
       calls.delete(call.id);
       call.state = 'ended';
       io.to('u:' + otherSide(call, socket.user.id)).emit('call:ended', { callId: call.id });
+      recordCallEnd(call, call.acceptedAt ? 'disconnected' : 'cancelled');
     }
   });
 });
@@ -4330,10 +4384,12 @@ function callAction(kind, req, res) {
     calls.delete(call.id);
     call.state = 'ended';
     pushCallEvent(other, 'call:rejected', { callId: call.id });
+    recordCallEnd(call, 'rejected');
   } else if (kind === 'hangup') {
     calls.delete(call.id);
     call.state = 'ended';
     pushCallEvent(other, 'call:ended', { callId: call.id, reason: 'hangup' });
+    recordCallEnd(call, call.acceptedAt ? 'ended' : 'cancelled');
   } else if (kind === 'signal') {
     if (call.state === 'ended') return res.status(409).json({ error: 'المكالمة خلصت', code: 'ended' });
     pushCallEvent(other, 'call:signal', { callId: call.id, data: req.body && req.body.data });
