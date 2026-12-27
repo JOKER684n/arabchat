@@ -357,6 +357,13 @@ db.exec(`
   CREATE UNIQUE INDEX IF NOT EXISTS star_order_events_delivery ON star_order_events(delivery_id);
 `);
 
+// إطارات المناسبات (بند 28): صف لكل (حساب، إطار) خده في موسمه.
+db.exec(`CREATE TABLE IF NOT EXISTS frame_claims (
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  frame TEXT NOT NULL,
+  claimed_at TEXT NOT NULL,
+  PRIMARY KEY (user_id, frame)
+)`);
 db.exec(`CREATE TABLE IF NOT EXISTS decorations (
   user_id INTEGER PRIMARY KEY,
   title TEXT,
@@ -505,6 +512,9 @@ const q = {
   clearReaction: db.prepare('DELETE FROM reactions WHERE message_id = ? AND user_id = ?'),
   msgPref: db.prepare('SELECT msg_from AS value FROM users WHERE id = ?'),
   getDecoration: db.prepare('SELECT title, frame, name_color, badge FROM decorations WHERE user_id = ?'),
+  claimFrame: db.prepare('INSERT OR IGNORE INTO frame_claims (user_id, frame, claimed_at) VALUES (?, ?, ?)'),
+  myFrameClaims: db.prepare('SELECT frame, claimed_at FROM frame_claims WHERE user_id = ?'),
+  hasFrameClaim: db.prepare('SELECT 1 AS ok FROM frame_claims WHERE user_id = ? AND frame = ?'),
   setDecoration: db.prepare('INSERT INTO decorations (user_id, title, frame, name_color, badge, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET title = excluded.title, frame = excluded.frame, name_color = excluded.name_color, badge = excluded.badge, updated_at = excluded.updated_at'),
   myNicknames: db.prepare('SELECT target_id, name FROM nicknames WHERE owner_id = ?'),
   setNickname: db.prepare('INSERT INTO nicknames (owner_id, target_id, name, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(owner_id, target_id) DO UPDATE SET name = excluded.name, updated_at = excluded.updated_at'),
@@ -808,6 +818,21 @@ const DECOR_COLORS = ['default', 'violet', 'mint', 'sky', 'gold', 'rose'];
 const DECOR_BADGES = ['none', 'early', 'verified'];
 // Locked until there is a way to earn them. No purchase path exists, by design.
 const DECOR_LOCKED = ['gold', 'rose'];
+
+/* إطارات المناسبات (بند 28): إطار لكل موسم، بيتاخد مجانًا وهو شغّال بس، وبيفضل
+   مع صاحبه بعد كده للأبد. مفيش نجوم ولا دفع — اللي بيحدد الإتاحة هو التاريخ. */
+const OCCASION_FRAMES = [
+  { id: 'ramadan', season: 'ramadan', name: 'رمضان', colors: ['#C9A227', '#F5E6A8'] },
+  { id: 'eid', season: 'eid-fitr', name: 'العيد', colors: ['#3FA9C9', '#A8E6F2'] },
+  { id: 'adha', season: 'eid-adha', name: 'الأضحى', colors: ['#2FA36B', '#9BE7C4'] },
+  { id: 'mawlid', season: 'mawlid', name: 'المولد', colors: ['#7A9E5B', '#CDE3B4'] },
+  { id: 'newyear', season: 'new-year', name: 'رأس السنة', colors: ['#E0A93B', '#FFE3A3'] },
+];
+const OCCASION_IDS = OCCASION_FRAMES.map(function (f) { return f.id; });
+const ALL_FRAMES = DECOR_FRAMES.concat(OCCASION_IDS);
+function occasionFrameById(id) {
+  return OCCASION_FRAMES.find(function (f) { return f.id === id; }) || null;
+}
 
 function decorationFor(userId) {
   const row = q.getDecoration.get(userId);
@@ -3259,6 +3284,54 @@ app.delete('/api/nicknames/:targetId', requireUser, (req, res) => {
   res.json({ ok: true, targetId: targetId });
 });
 
+// الموسم الفعلي: التثبيت الإداري بيكسب التاريخ، و'off' بيقفل الاتنين.
+function effectiveSeason(now) {
+  const override = configGet('seasonal_override');
+  if (override === 'off') return null;
+  const forced = override ? seasonById(override) : null;
+  if (forced) return { id: forced.id, endsAt: null, forced: true };
+  const s = seasonFor(now);
+  if (!s) return null;
+  return { id: s.id, endsAt: seasonEnd(now, s), forced: false };
+}
+
+// إطارات المناسبات: اللي شغّال دلوقتي، وآخر يوم فيه، واللي الحساب خده خلاص.
+app.get('/api/frames/occasion', requireUser, (req, res) => {
+  const now = new Date();
+  const active = effectiveSeason(now);
+  const mine = {};
+  q.myFrameClaims.all(req.user.id).forEach(function (r) { mine[r.frame] = r.claimed_at; });
+  res.json({
+    frames: OCCASION_FRAMES.map(function (f) {
+      const on = !!active && active.id === f.season;
+      return {
+        id: f.id,
+        name: f.name,
+        colors: f.colors,
+        season: f.season,
+        active: on,
+        endsAt: on ? (active.endsAt || null) : null,
+        claimed: !!mine[f.id],
+        claimedAt: mine[f.id] || null,
+      };
+    }),
+  });
+});
+
+// الإطار بيتاخد مجانًا وهو شغّال بس. بعد كده بيفضل مع صاحبه ومش بيتشال.
+app.post('/api/frames/occasion/:id', requireUser, (req, res) => {
+  const id = String(req.params.id || '');
+  const frame = occasionFrameById(id);
+  if (!frame) return res.status(404).json({ error: 'الإطار مش موجود' });
+  if (q.hasFrameClaim.get(req.user.id, id)) return res.json({ ok: true, frame: id, already: true });
+  const active = effectiveSeason(new Date());
+  if (!active || active.id !== frame.season) {
+    return res.status(400).json({ error: 'الإطار ده بياخد في موسمه بس' });
+  }
+  q.claimFrame.run(req.user.id, id, new Date().toISOString());
+  res.json({ ok: true, frame: id, already: false });
+});
+
 app.get('/api/decorations', requireUser, (req, res) => {
   res.json({
     frames: DECOR_FRAMES,
@@ -3278,7 +3351,11 @@ app.patch('/api/me/decoration', requireUser, (req, res) => {
     nameColor: body.nameColor === undefined ? current.nameColor : String(body.nameColor),
     badge: body.badge === undefined ? current.badge : String(body.badge)
   };
-  if (DECOR_FRAMES.indexOf(next.frame) === -1) return res.status(400).json({ error: 'الإطار غير معروف' });
+  if (ALL_FRAMES.indexOf(next.frame) === -1) return res.status(400).json({ error: 'الإطار غير معروف' });
+  // إطار مناسبة لازم يكون متاخد الأول: الشكل مش بيتفتح بالكتابة.
+  if (OCCASION_IDS.indexOf(next.frame) !== -1 && !q.hasFrameClaim.get(req.user.id, next.frame)) {
+    return res.status(403).json({ error: 'الإطار ده بيتاخد في موسمه' });
+  }
   if (DECOR_COLORS.indexOf(next.nameColor) === -1) return res.status(400).json({ error: 'اللون غير معروف' });
   if (DECOR_BADGES.indexOf(next.badge) === -1) return res.status(400).json({ error: 'الشارة غير معروفة' });
   if (DECOR_LOCKED.indexOf(next.frame) !== -1 || DECOR_LOCKED.indexOf(next.nameColor) !== -1) {
