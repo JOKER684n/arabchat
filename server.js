@@ -34,6 +34,21 @@ if (!SESSION_SECRET) {
 
 /* ---------------- قاعدة البيانات ---------------- */
 const db = new Database(path.join(DATA_DIR, 'chat.db'));
+
+// بحث عربي (بند «البحث الذكي»): تطبيع الحروف قبل المقارنة، عشان «احمد» يلاقي
+// «أحمد»، و«مكالمه» تلاقي «مكالمة»، والتشكيل ما يفرقش. الدالة بتتسجل في SQLite
+// وبتتستخدم في الاستعلام نفسه، فمفيش نسخة زيادة من المحتوى ولا فهرس جديد.
+function normArabic(v) {
+  return String(v == null ? '' : v)
+    .replace(/[\u064B-\u0652\u0670\u0640]/g, '')
+    .replace(/[\u0623\u0625\u0622\u0671]/g, '\u0627')
+    .replace(/\u0629/g, '\u0647')
+    .replace(/\u0649/g, '\u064A')
+    .replace(/\u0624/g, '\u0648')
+    .replace(/\u0626/g, '\u064A')
+    .toLowerCase();
+}
+try { db.function('norm', { deterministic: true }, normArabic); } catch (e) {}
 db.pragma('journal_mode = WAL');
 db.exec(`
   CREATE TABLE IF NOT EXISTS users (
@@ -649,6 +664,37 @@ const q = {
   membersSince: db.prepare('SELECT COUNT(*) AS n FROM members WHERE conversation_id = ? AND created_at >= ?'),
   channelViewersSince: db.prepare('SELECT COUNT(*) AS n FROM channel_views WHERE conversation_id = ? AND created_at >= ?'),
   channelReaders: db.prepare('SELECT COUNT(*) AS n FROM reads WHERE chat_key = ?'),
+  // البحث الذكي: كل صف هنا المستخدم شايفه أصلًا (عضو أو طرف أو عام).
+  searchMessages: db.prepare(`SELECT m.id, m.scope, m.conversation_id, m.dm_user_id, m.sender_id, m.body, m.created_at, m.image, m.audio,
+      c.name AS conv_name, c.type AS conv_type
+    FROM messages m LEFT JOIN conversations c ON c.id = m.conversation_id
+    WHERE m.deleted = 0 AND (
+      (m.scope IN ('group','channel') AND m.conversation_id IN (SELECT conversation_id FROM members WHERE user_id = ?))
+      OR (m.scope = 'dm' AND (m.sender_id = ? OR m.dm_user_id = ?))
+      OR (m.scope = 'public')
+    )
+    AND (norm(m.body) LIKE ? ESCAPE '\\'
+      OR norm(IFNULL(m.image,'')) LIKE ? ESCAPE '\\'
+      OR norm(IFNULL(m.audio,'')) LIKE ? ESCAPE '\\')
+    ORDER BY m.id DESC LIMIT 25`),
+  searchMessagesNoAudio: db.prepare(`SELECT m.id, m.scope, m.conversation_id, m.dm_user_id, m.sender_id, m.body, m.created_at, m.image,
+      c.name AS conv_name, c.type AS conv_type
+    FROM messages m LEFT JOIN conversations c ON c.id = m.conversation_id
+    WHERE m.deleted = 0 AND (
+      (m.scope IN ('group','channel') AND m.conversation_id IN (SELECT conversation_id FROM members WHERE user_id = ?))
+      OR (m.scope = 'dm' AND (m.sender_id = ? OR m.dm_user_id = ?))
+      OR (m.scope = 'public')
+    )
+    AND (norm(m.body) LIKE ? ESCAPE '\\'
+      OR norm(IFNULL(m.image,'')) LIKE ? ESCAPE '\\')
+    ORDER BY m.id DESC LIMIT 25`),
+  searchChannels: db.prepare(`SELECT c.id, c.name, c.description,
+      (SELECT COUNT(*) FROM members mm WHERE mm.conversation_id = c.id) AS members
+    FROM conversations c
+    WHERE c.type = 'channel' AND c.is_public = 1
+      AND (norm(c.name) LIKE ? ESCAPE '\\' OR norm(IFNULL(c.description,'')) LIKE ? ESCAPE '\\'
+           OR norm(c.name) LIKE ? ESCAPE '\\')
+    LIMIT 10`),
   idHold: db.prepare('SELECT user_id, until FROM id_holds WHERE username_lower = ?'),
   setIdHold: db.prepare('INSERT INTO id_holds (username_lower, user_id, until) VALUES (?, ?, ?) ON CONFLICT(username_lower) DO UPDATE SET user_id = excluded.user_id, until = excluded.until'),
   dropIdHold: db.prepare('DELETE FROM id_holds WHERE username_lower = ?'),
@@ -2030,6 +2076,56 @@ app.post('/api/channels/:id/view', requireUser, (req, res) => {
   if (!conv || conv.type !== 'channel') return res.status(404).json({ error: 'القناة مش موجودة' });
   q.addChannelView.run(id, req.user.id, new Date().toISOString());
   res.json({ views: q.countChannelViews.get(id).n });
+});
+
+/* ---------------- البحث الذكي ----------------
+   بحث واحد في الحاجات اللي المستخدم شايفها أصلًا: رسايل محادثاته (جروب/قناة هو
+   عضو فيها)، الخاص بتاعه، المنشورات العامة، وأسماء وأوصاف القنوات العامة.
+   - بيطابق وسط الكلمة (مش من أولها بس)، وبيتجاهل الهمزات والتاء المربوطة والتشكيل.
+   - بيدوّر في أسماء الملفات كمان (مسار الصورة أو الصوت).
+   - **مفيش أي بحث في المستخدمين هنا**: مفيش قايمة ناس ولا مطابقة جزئية بالأسماء —
+     ده مقفول من الأول وفضل مقفول. البحث في الناس لسه مطابقة بالظبط في الدليل.
+   - مفيش محتوى خاص حد تاني: كل صف هنا المستخدم عضو فيه أو عام أصلًا. */
+app.get('/api/search', requireUser, (req, res) => {
+  const raw = String((req.query && req.query.q) || '').trim().slice(0, 80);
+  if (normArabic(raw).length < 2) return res.json({ q: raw, messages: [], channels: [] });
+  const like = '%' + normArabic(raw).replace(/[\\%_]/g, function (c) { return '\\' + c; }) + '%';
+  const me = req.user.id;
+  let rows = [];
+  try {
+    rows = q.searchMessages.all(me, me, me, like, like, like);
+  } catch (e) {
+    rows = q.searchMessagesNoAudio.all(me, me, me, like, like);
+  }
+  const out = rows.map(function (r) {
+    const body = String(r.body || '');
+    const idx = normArabic(body).indexOf(normArabic(raw));
+    const from = idx > 30 ? idx - 30 : 0;
+    let excerpt = body.slice(from, from + 120);
+    if (from > 0) excerpt = '…' + excerpt;
+    if (body.length > from + 120) excerpt = excerpt + '…';
+    const chatKey = r.scope === 'public' ? 'public' : r.scope + ':' + (r.scope === 'dm' ? (r.sender_id === me ? r.dm_user_id : r.sender_id) : r.conversation_id);
+    return {
+      id: r.id,
+      scope: r.scope,
+      chatKey: chatKey,
+      chatTitle: r.scope === 'public' ? 'الحيط العام' : (r.conv_name || ''),
+      excerpt: excerpt,
+      hasImage: !!r.image,
+      hasAudio: !!(r.audio && String(r.audio).length),
+      at: r.created_at
+    };
+  });
+  const channels = q.searchChannels.all(like, like, like).map(function (c) {
+    return {
+      id: c.id,
+      name: c.name,
+      description: c.description || '',
+      memberCount: c.members || 0,
+      official: !!q.channelOfficial.get(c.id)
+    };
+  });
+  res.json({ q: raw, messages: out, channels: channels });
 });
 
 /* ---------------- ArabChat Creator (بند 30): لوحة أرقام القناة ----------------
