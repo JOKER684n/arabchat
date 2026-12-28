@@ -829,10 +829,42 @@ function publishedApk(name) {
   } catch (e) {}
   return null;
 }
-app.get('/app.apk', function (req, res, next) {
-  const f = publishedApk('app.apk');
-  if (f) return res.sendFile(f);
-  next();
+// /app.apk: آخر نسخة بتكسب. في نسخة قديمة على الفوليوم (نشر إداري قديم) وفي
+// نسخة أحدث في public/arabchat-latest.apk — بنقارن وقت التعديل ونخدم الأحدث،
+// فالراوت الصريح بيكسب على الملف الساكن وما بيسيبش نسخة قديمة تتخدم. النشر
+// الإداري (/api/app-apk) لسه بيكسب لو هو الأحدث.
+function newestApk(volumeName, publicName) {
+  const volume = publishedApk(volumeName);
+  const pub = path.join(__dirname, 'public', publicName);
+  const stamp = function (f) {
+    try { return fs.statSync(f).mtimeMs; } catch (e) { return -1; }
+  };
+  const pubOk = (function () {
+    try { return fs.statSync(pub).size > 1024 * 1024; } catch (e) { return false; }
+  })();
+  // لو الاتنين بنفس الوقت، الأحدث المنشور من الريبو (public) هو المرجع.
+  if (volume && (!pubOk || stamp(volume) > stamp(pub))) return volume;
+  if (pubOk) return pub;
+  return volume || null;
+}
+function sendApk(res, file, downloadName) {
+  res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  if (downloadName) res.setHeader('Content-Disposition', 'attachment; filename="' + downloadName + '"');
+  return res.sendFile(file);
+}
+app.get('/app.apk', function (req, res) {
+  const f = newestApk('app.apk', 'arabchat-latest.apk');
+  if (!f) return res.status(404).json({ error: 'مفيش نسخة منشورة' });
+  return sendApk(res, f, 'arabchat.apk');
+});
+// نفس الحاجة لللينك الثابت: صريح، بنفس النوع، ومن غير كاش.
+app.get('/arabchat-latest.apk', function (req, res) {
+  const f = newestApk('app.apk', 'arabchat-latest.apk');
+  if (!f) return res.status(404).json({ error: 'مفيش نسخة منشورة' });
+  return sendApk(res, f, 'arabchat-latest.apk');
 });
 app.get('/arabchat-test.apk', function (req, res, next) {
   const f = publishedApk('arabchat-test.apk');
