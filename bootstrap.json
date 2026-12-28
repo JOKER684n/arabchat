@@ -1,27 +1,27 @@
 {
-  "_note": "تعبئة المالك (owner seed). النجوم بتتحط مرة واحدة لكل حساب على حدة (علامة owner_seed_acct_) فحساب جديد بيتضاف بعدين بيتعبى لوحده. إصدار التطبيق بيتحط بس لو لسه مش متظبط. كل خطوة بتتسجل في اللوج وفي /api/health.",
-  "stars": {
-    "amount": 10000000000000,
-    "match": [
-      "m:song",
-      "m.song",
-      "m_song",
-      "m-song",
-      "msong",
-      "song",
-      "عرب شات",
-      "arabchat",
-      "arab chat",
-      "arab-chat",
-      "arab_chat",
-      "arab.chat"
-    ],
-    "maxAccounts": 3
-  },
-  "appVersion": {
-    "versionCode": 134,
-    "versionName": "3.0.121",
-    "url": "https://arab-chat.song-dev.my.id/arabchat-latest.apk",
-    "notes": "تحويل الفويس لنص على الجهاز: زرار تحت كل فويس، ومفتاح تحويل تلقائي في الإعدادات"
-  }
+ "_note": "تعبئة المالك (owner seed). النجوم بتتحط مرة واحدة لكل حساب على حدة (علامة owner_seed_acct_) فحساب جديد بيتضاف بعدين بيتعبى لوحده. إصدار التطبيق بيتحط بس لو لسه مش متظبط. كل خطوة بتتسجل في اللوج وفي /api/health.",
+ "stars": {
+  "amount": 10000000000000,
+  "match": [
+   "m:song",
+   "m.song",
+   "m_song",
+   "m-song",
+   "msong",
+   "song",
+   "عرب شات",
+   "arabchat",
+   "arab chat",
+   "arab-chat",
+   "arab_chat",
+   "arab.chat"
+  ],
+  "maxAccounts": 3
+ },
+ "appVersion": {
+  "versionCode": 135,
+  "versionName": "3.0.122",
+  "url": "https://arab-chat.song-dev.my.id/arabchat-latest.apk",
+  "notes": "مشاركة الموقع: تقريبي (المدينة والحي) أو مباشر ١٥ د / ساعة / ٨ ساعات — بموافقة الطرفين، ومقفولة افتراضيًا"
+ }
 }
