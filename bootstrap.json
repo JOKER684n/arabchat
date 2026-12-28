@@ -19,9 +19,9 @@
   "maxAccounts": 3
  },
  "appVersion": {
-  "versionCode": 135,
-  "versionName": "3.0.122",
+  "versionCode": 136,
+  "versionName": "3.0.123",
   "url": "https://arab-chat.song-dev.my.id/arabchat-latest.apk",
-  "notes": "مشاركة الموقع: تقريبي (المدينة والحي) أو مباشر ١٥ د / ساعة / ٨ ساعات — بموافقة الطرفين، ومقفولة افتراضيًا"
+  "notes": "لو لقطة الموقع المباشر بقت قديمة، الكارت بيحذّرك بلون تحذير بدل ما يعرضها كأنها حديثة"
  }
 }
