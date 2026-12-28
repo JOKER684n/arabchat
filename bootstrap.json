@@ -19,9 +19,9 @@
     "maxAccounts": 3
   },
   "appVersion": {
-    "versionCode": 133,
-    "versionName": "3.0.120",
+    "versionCode": 134,
+    "versionName": "3.0.121",
     "url": "https://arab-chat.song-dev.my.id/arabchat-latest.apk",
-    "notes": "قص الفويس قبل الإرسال: موجة حقيقية ومقبضين ومعاينة، والقص على الجهاز من غير إعادة ترميز"
+    "notes": "تحويل الفويس لنص على الجهاز: زرار تحت كل فويس، ومفتاح تحويل تلقائي في الإعدادات"
   }
 }
