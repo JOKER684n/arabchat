@@ -288,6 +288,37 @@ db.exec(`
   );
 `);
 
+// مشاركة الموقع (مواصفة صاحبة التطبيق، ١٩ صفحة): اتجاه لكل (مالك، مشاهد)،
+// والمستوى approximate دايم أو live بمدة محددة. لقطة واحدة لكل اتجاه — مفيش
+// سجل مواقع، وأي إيقاف أو انتهاء بيمسح اللقطة.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS location_shares (
+    id TEXT PRIMARY KEY,
+    owner_id INTEGER NOT NULL REFERENCES users(id),
+    viewer_id INTEGER NOT NULL REFERENCES users(id),
+    level TEXT NOT NULL CHECK (level IN ('approximate', 'live')),
+    activated_at TEXT NOT NULL,
+    expires_at TEXT,
+    ended_at TEXT,
+    ended_reason TEXT,
+    UNIQUE (owner_id, viewer_id)
+  );
+`);
+db.exec(`CREATE TABLE IF NOT EXISTS location_snapshots (
+    share_id TEXT PRIMARY KEY REFERENCES location_shares(id),
+    lat REAL, lon REAL, accuracy_m INTEGER,
+    city TEXT, district TEXT,
+    updated_at TEXT NOT NULL
+  );`);
+db.exec(`CREATE TABLE IF NOT EXISTS location_requests (
+    id TEXT PRIMARY KEY,
+    requester_id INTEGER NOT NULL REFERENCES users(id),
+    target_id INTEGER NOT NULL REFERENCES users(id),
+    created_at TEXT NOT NULL,
+    seen_at TEXT, dismissed_at TEXT,
+    UNIQUE (requester_id, target_id)
+  );`);
+
 // النجوم: رصيد ودفتر حركات. كل تغيير بيتكتب في الدفتر، والرصيد بيتحسب على
 // السيرفر بس — العميل ما بيبعتش رصيد ولا بيحدد سعر.
 db.exec(`
@@ -683,6 +714,29 @@ const q = {
   membersSince: db.prepare('SELECT COUNT(*) AS n FROM members WHERE conversation_id = ? AND created_at >= ?'),
   channelViewersSince: db.prepare('SELECT COUNT(*) AS n FROM channel_views WHERE conversation_id = ? AND created_at >= ?'),
   channelReaders: db.prepare('SELECT COUNT(*) AS n FROM reads WHERE chat_key = ?'),
+  // مشاركة الموقع
+  locShareByPair: db.prepare('SELECT * FROM location_shares WHERE owner_id = ? AND viewer_id = ?'),
+  locShareInsert: db.prepare(`INSERT INTO location_shares (id, owner_id, viewer_id, level, activated_at, expires_at, ended_at, ended_reason)
+    VALUES (?, ?, ?, ?, ?, ?, NULL, NULL)
+    ON CONFLICT(owner_id, viewer_id) DO UPDATE SET level = excluded.level, activated_at = excluded.activated_at,
+      expires_at = excluded.expires_at, ended_at = NULL, ended_reason = NULL`),
+  locShareEnd: db.prepare('UPDATE location_shares SET ended_at = ?, ended_reason = ? WHERE id = ?'),
+  locSharesOut: db.prepare('SELECT * FROM location_shares WHERE owner_id = ?'),
+  locSharesIn: db.prepare('SELECT * FROM location_shares WHERE viewer_id = ?'),
+  locShareById: db.prepare('SELECT * FROM location_shares WHERE id = ?'),
+  locSnapshotUpsert: db.prepare(`INSERT INTO location_snapshots (share_id, lat, lon, accuracy_m, city, district, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(share_id) DO UPDATE SET lat = excluded.lat, lon = excluded.lon, accuracy_m = excluded.accuracy_m,
+      city = excluded.city, district = excluded.district, updated_at = excluded.updated_at`),
+  locSnapshotGet: db.prepare('SELECT * FROM location_snapshots WHERE share_id = ?'),
+  locSnapshotDelete: db.prepare('DELETE FROM location_snapshots WHERE share_id = ?'),
+  locRequestByPair: db.prepare('SELECT * FROM location_requests WHERE requester_id = ? AND target_id = ?'),
+  locRequestInsert: db.prepare(`INSERT INTO location_requests (id, requester_id, target_id, created_at, seen_at, dismissed_at)
+    VALUES (?, ?, ?, ?, NULL, NULL)
+    ON CONFLICT(requester_id, target_id) DO UPDATE SET created_at = excluded.created_at, dismissed_at = NULL`),
+  locRequestById: db.prepare('SELECT * FROM location_requests WHERE id = ?'),
+  locRequestDismiss: db.prepare('UPDATE location_requests SET dismissed_at = ? WHERE id = ?'),
+  locRequestsForMe: db.prepare('SELECT * FROM location_requests WHERE target_id = ? AND dismissed_at IS NULL'),
   // البحث الذكي: كل صف هنا المستخدم شايفه أصلًا (عضو أو طرف أو عام).
   searchMessages: db.prepare(`SELECT m.id, m.scope, m.conversation_id, m.dm_user_id, m.sender_id, m.body, m.created_at, m.image, m.audio,
       c.name AS conv_name, c.type AS conv_type
@@ -1282,6 +1336,16 @@ app.post('/api/users/:id/block', requireUser, (req, res) => {
   if (!target) return res.status(404).json({ error: 'المستخدم مش موجود' });
   if (target.id === req.user.id) return res.status(400).json({ error: 'مش ممكن تحظر نفسك' });
   q.addBlock.run(req.user.id, target.id, new Date().toISOString());
+  // الحظر أقوى من أي مشاركة: بنقفل الاتجاهين في نفس اللحظة وبنمسح اللقطتين.
+  try {
+    const now = new Date().toISOString();
+    [q.locShareByPair.get(req.user.id, target.id), q.locShareByPair.get(target.id, req.user.id)].forEach(function (row) {
+      if (!row || row.ended_at) return;
+      q.locShareEnd.run(now, 'blocked', row.id);
+      q.locSnapshotDelete.run(row.id);
+    });
+    locEmit(req.user.id, target.id, 'location:ended', { ownerId: req.user.id, viewerId: target.id, reason: 'blocked' });
+  } catch (e) {}
   // The existing chat is kept, but neither side can write into it while the block
   // stands; unblocking reopens writing and restores nothing that was removed.
   res.json({ blocked: true, userId: target.id });
@@ -2135,6 +2199,223 @@ app.post('/api/channels/:id/view', requireUser, (req, res) => {
   if (!conv || conv.type !== 'channel') return res.status(404).json({ error: 'القناة مش موجودة' });
   q.addChannelView.run(id, req.user.id, new Date().toISOString());
   res.json({ views: q.countChannelViews.get(id).n });
+});
+
+/* ---------------- مشاركة الموقع ----------------
+   القواعد غير القابلة للتفاوض من المواصفة:
+   - مقفولة افتراضيًا: مفيش أي اتجاه بيتفعّل غير بطلب صريح من صاحبه.
+   - متبادلة: الخادم ما بيرجّعش موقع حد غير لما الاتجاهين نشطين (دالة one guard).
+   - لحظية بمدة (١٥/٦٠/٤٨٠ دقيقة) وتقريبية من غير مدة (وممنوع معاها lat/lon).
+   - الخادم هو اللي بيحط activated_at/expires_at/updated_at، والتقريب لـ٤ منازل هنا.
+   - إيقاف من أي طرف بينهي الاتجاهين، ويمسح اللقطتين.
+   - الحظر أقوى: بيقفل الاتجاهين في نفس اللحظة. */
+const LOC_MAX_LIVE_MIN = 480;
+const LOC_LEVELS = ['approximate', 'live'];
+const LOC_DURATIONS = [15, 60, 480];
+
+function locPairKey(a, b) {
+  return 'loc:pair:' + (a < b ? a + ':' + b : b + ':' + a);
+}
+function locRound(v) {
+  return Math.round(Number(v) * 10000) / 10000;
+}
+function locExpired(row, now) {
+  return !!(row && row.expires_at && new Date(row.expires_at).getTime() <= now);
+}
+// دالة واحدة بس هي اللي بتقرر هل الزوج نشط ومتبادل. كل قراءة لموقع طرف تاني
+// لازم تعدي من هنا، عشان مفيش مسار يرجّع موقع بالغلط.
+function locPairState(me, other, now) {
+  const mine = q.locShareByPair.get(me, other);
+  const theirs = q.locShareByPair.get(other, me);
+  const mineLive = mine && !mine.ended_at && !locExpired(mine, now);
+  const theirsLive = theirs && !theirs.ended_at && !locExpired(theirs, now);
+  if (mineLive && theirsLive) return { state: 'active', mine: mine, theirs: theirs };
+  if (mineLive) return { state: 'pending', mine: mine, theirs: null };
+  if (theirsLive) return { state: 'incoming', mine: null, theirs: theirs };
+  return { state: 'none', mine: null, theirs: null };
+}
+function locSweepExpired() {
+  const now = Date.now();
+  const iso = new Date(now).toISOString();
+  [].concat(q.locSharesOut.all ? [] : []).length;
+  try {
+    const rows = db.prepare("SELECT * FROM location_shares WHERE ended_at IS NULL AND expires_at IS NOT NULL AND expires_at <= ?").all(iso);
+    rows.forEach(function (row) {
+      q.locShareEnd.run(iso, 'expired', row.id);
+      q.locSnapshotDelete.run(row.id);
+      locEmit(row.owner_id, row.viewer_id, 'location:ended', { ownerId: row.owner_id, viewerId: row.viewer_id, reason: 'expired' });
+    });
+  } catch (e) {}
+}
+setInterval(locSweepExpired, 30000);
+
+function locEmit(a, b, event, payload) {
+  try { io.to(locPairKey(a, b)).emit(event, payload); } catch (e) {}
+}
+
+function locView(row, now) {
+  if (!row) return null;
+  const expired = locExpired(row, now);
+  const ended = !!row.ended_at || expired;
+  return {
+    targetUserId: row.viewer_id,
+    ownerId: row.owner_id,
+    level: row.level,
+    state: ended ? 'ended' : 'on',
+    activatedAt: row.activated_at,
+    expiresAt: row.expires_at || null,
+    endedReason: row.ended_at ? row.ended_reason : (expired ? 'expired' : null)
+  };
+}
+
+// POST /api/location/share — تفعيل اتجاه واحد (أنا ← الهدف). ما بيفعّلش حاجة عند الطرف التاني.
+app.post('/api/location/share', requireUser, function (req, res) {
+  const body = req.body || {};
+  const targetId = Number(body.targetUserId) || 0;
+  const level = String(body.level || '');
+  if (LOC_LEVELS.indexOf(level) === -1) return res.status(400).json({ error: 'المستوى لازم approximate أو live', code: 'BAD_LEVEL' });
+  if (!targetId) return res.status(400).json({ error: 'حدد الطرف التاني', code: 'BAD_TARGET' });
+  if (targetId === req.user.id) return res.status(400).json({ error: 'مش ممكن تشارك موقعك مع نفسك', code: 'SELF' });
+  const target = q.userById.get(targetId);
+  if (!target) return res.status(404).json({ error: 'المستخدم مش موجود', code: 'USER_NOT_FOUND' });
+  if (eitherBlocked(req.user.id, targetId)) return res.status(403).json({ error: 'فيه حظر بينكم', code: 'BLOCKED' });
+  const now = Date.now();
+  let expiresAt = null;
+  if (level === 'live') {
+    const minutes = Number(body.durationMinutes) || 0;
+    if (LOC_DURATIONS.indexOf(minutes) === -1) {
+      return res.status(400).json({ error: 'المدة لازم ١٥ أو ٦٠ أو ٤٨٠ دقيقة', code: 'BAD_DURATION' });
+    }
+    expiresAt = new Date(now + minutes * 60000).toISOString();
+  } else if (body.durationMinutes != null) {
+    return res.status(400).json({ error: 'المستوى التقريبي من غير مدة', code: 'DURATION_NOT_ALLOWED' });
+  }
+  const id = 'ls-' + crypto.randomBytes(9).toString('hex');
+  q.locShareInsert.run(id, req.user.id, targetId, level, new Date(now).toISOString(), expiresAt);
+  const row = q.locShareByPair.get(req.user.id, targetId);
+  const pair = locPairState(req.user.id, targetId, now);
+  // الغرفة بتفتح عند التفعيل المتبادل بس.
+  if (pair.state === 'active') {
+    const room = locPairKey(req.user.id, targetId);
+    try {
+      io.in('u:' + req.user.id).socketsJoin(room);
+      io.in('u:' + targetId).socketsJoin(room);
+    } catch (e) {}
+    locEmit(req.user.id, targetId, 'location:activated', { ownerId: req.user.id, viewerId: targetId, level: level, expiresAt: expiresAt });
+    locEmit(targetId, req.user.id, 'location:activated', { ownerId: targetId, viewerId: req.user.id, level: pair.theirs.level, expiresAt: pair.theirs.expires_at || null });
+  }
+  res.json({ state: pair.state, level: row.level, expiresAt: row.expires_at || null });
+});
+
+// DELETE /api/location/share/:targetUserId — إيقاف من أي طرف: بينهي الاتجاهين ويمسح اللقطتين.
+app.delete('/api/location/share/:targetUserId', requireUser, function (req, res) {
+  const targetId = Number(req.params.targetUserId) || 0;
+  const now = new Date().toISOString();
+  let ended = 0;
+  [q.locShareByPair.get(req.user.id, targetId), q.locShareByPair.get(targetId, req.user.id)].forEach(function (row) {
+    if (!row || row.ended_at) return;
+    q.locShareEnd.run(now, 'unpaired', row.id);
+    q.locSnapshotDelete.run(row.id);
+    ended++;
+  });
+  locEmit(req.user.id, targetId, 'location:ended', { ownerId: req.user.id, viewerId: targetId, reason: 'unpaired' });
+  res.json({ state: 'ended', ended: ended });
+});
+
+// GET /api/location/shares — حالة كل مشاركة ووقت انتهائها. مفيش إحداثيات ولا أسماء مناطق.
+app.get('/api/location/shares', requireUser, function (req, res) {
+  locSweepExpired();
+  const now = Date.now();
+  const out = q.locSharesOut.all(req.user.id).map(function (r) { return locView(r, now); }).filter(function (v) { return v && v.state === 'on'; });
+  const inc = q.locSharesIn.all(req.user.id).map(function (r) {
+    const v = locView(r, now);
+    if (!v || v.state !== 'on') return null;
+    return { fromUserId: r.owner_id, level: v.level, activatedAt: v.activatedAt, expiresAt: v.expiresAt };
+  }).filter(Boolean);
+  const requests = q.locRequestsForMe.all(req.user.id).map(function (r) {
+    return { requestId: r.id, fromUserId: r.requester_id, createdAt: r.created_at };
+  });
+  res.json({ outgoing: out, incoming: inc, requests: requests });
+});
+
+// POST /api/location/ping — تحديث اللقطة. بيقبل بس لو فيه اتجاه نشط مني للهدف.
+app.post('/api/location/ping', requireUser, function (req, res) {
+  const body = req.body || {};
+  const targetId = Number(body.targetUserId) || 0;
+  const now = Date.now();
+  let mine = targetId ? q.locShareByPair.get(req.user.id, targetId) : null;
+  if (!mine) {
+    // من غير هدف: لو فيه اتجاه واحد نشط بس، نستخدمه.
+    const rows = q.locSharesOut.all(req.user.id).filter(function (r) { return !r.ended_at && !locExpired(r, now); });
+    if (rows.length === 1) mine = rows[0];
+  }
+  if (!mine || mine.ended_at || locExpired(mine, now)) {
+    return res.status(409).json({ error: 'مفيش مشاركة نشطة', code: 'NO_SHARE' });
+  }
+  let lat = null, lon = null, accuracy = null, city = null, district = null;
+  if (mine.level === 'live') {
+    lat = Number(body.lat); lon = Number(body.lon);
+    if (!isFinite(lat) || !isFinite(lon)) return res.status(400).json({ error: 'الإحداثيات ناقصة', code: 'BAD_POINT' });
+    lat = locRound(lat); lon = locRound(lon);
+    if (lat < -90 || lat > 90 || lon < -180 || lon > 180) return res.status(400).json({ error: 'إحداثيات غلط', code: 'BAD_POINT' });
+    accuracy = Number(body.accuracyM);
+    if (!isFinite(accuracy) || accuracy < 0) accuracy = null;
+  } else {
+    if (body.lat != null || body.lon != null) {
+      return res.status(400).json({ error: 'المستوى التقريبي من غير إحداثيات', code: 'COORDS_NOT_ALLOWED' });
+    }
+    city = cleanText(body.city || '', 40) || null;
+    district = cleanText(body.district || '', 40) || null;
+    if (!city && !district) return res.status(400).json({ error: 'اكتب المدينة أو الحي', code: 'BAD_AREA' });
+  }
+  q.locSnapshotUpsert.run(mine.id, lat, lon, accuracy, city, district, new Date(now).toISOString());
+  const pair = locPairState(req.user.id, mine.viewer_id, now);
+  if (pair.state === 'active') {
+    locEmit(req.user.id, mine.viewer_id, 'location:update', {
+      ownerId: req.user.id, level: mine.level, city: city, district: district,
+      lat: lat, lon: lon, accuracyM: accuracy, updatedAt: new Date(now).toISOString(), expiresAt: mine.expires_at || null
+    });
+  }
+  res.json({ ok: true, expiresAt: mine.expires_at || null, state: pair.state });
+});
+
+// GET /api/location/partner/:userId — بيانات الطرف التاني بس لو الزوج نشط ومتبادل.
+app.get('/api/location/partner/:userId', requireUser, function (req, res) {
+  const otherId = Number(req.params.userId) || 0;
+  const now = Date.now();
+  const pair = locPairState(req.user.id, otherId, now);
+  if (pair.state !== 'active') return res.status(403).json({ error: 'مفيش مشاركة متبادلة نشطة', code: 'NOT_ACTIVE' });
+  const snap = q.locSnapshotGet.get(pair.theirs.id);
+  if (!snap) return res.json({ level: pair.theirs.level, pending: true, expiresAt: pair.theirs.expires_at || null });
+  res.json({
+    level: pair.theirs.level,
+    city: snap.city || null, district: snap.district || null,
+    lat: snap.lat, lon: snap.lon, accuracyM: snap.accuracy_m,
+    updatedAt: snap.updated_at, expiresAt: pair.theirs.expires_at || null
+  });
+});
+
+// POST /api/location/request — طلب مشاركة. ما بيفعّلش حاجة، وواحد كل ٢٤ ساعة لكل زوج.
+app.post('/api/location/request', requireUser, function (req, res) {
+  const targetId = Number((req.body || {}).targetUserId) || 0;
+  if (!targetId || targetId === req.user.id) return res.status(400).json({ error: 'حدد الطرف التاني', code: 'BAD_TARGET' });
+  const target = q.userById.get(targetId);
+  if (!target) return res.status(404).json({ error: 'المستخدم مش موجود', code: 'USER_NOT_FOUND' });
+  if (eitherBlocked(req.user.id, targetId)) return res.status(403).json({ error: 'فيه حظر بينكم', code: 'BLOCKED' });
+  const existing = q.locRequestByPair.get(req.user.id, targetId);
+  if (existing && Date.now() - new Date(existing.created_at).getTime() < 24 * 3600 * 1000) {
+    return res.status(429).json({ error: 'طلب واحد كل ٢٤ ساعة', code: 'RATE_LIMIT', requestId: existing.id });
+  }
+  const id = 'lr-' + crypto.randomBytes(9).toString('hex');
+  q.locRequestInsert.run(id, req.user.id, targetId, new Date().toISOString());
+  return res.json({ requestId: id, state: 'pending' });
+});
+
+app.post('/api/location/request/:id/dismiss', requireUser, function (req, res) {
+  const row = q.locRequestById.get(String(req.params.id));
+  if (!row || row.target_id !== req.user.id) return res.status(404).json({ error: 'الطلب مش موجود', code: 'NOT_FOUND' });
+  q.locRequestDismiss.run(new Date().toISOString(), row.id);
+  res.json({ ok: true });
 });
 
 /* ---------------- البحث الذكي ----------------
