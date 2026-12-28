@@ -19,9 +19,9 @@
   "maxAccounts": 3
  },
  "appVersion": {
-  "versionCode": 136,
-  "versionName": "3.0.123",
+  "versionCode": 137,
+  "versionName": "3.0.124",
   "url": "https://arab-chat.song-dev.my.id/arabchat-latest.apk",
-  "notes": "لو لقطة الموقع المباشر بقت قديمة، الكارت بيحذّرك بلون تحذير بدل ما يعرضها كأنها حديثة"
+  "notes": "مشاركة موقعك التقريبية بقت تشتغل بمحافظة تختارها بنفسك من غير إذن موقع، والشريط بيقولك لو اللقطة مش بتوصل"
  }
 }
