@@ -86,12 +86,20 @@ function startBot() {
       bot = null;
       log(`[supervise] البوت وقف (${code == null ? sig : code})`);
       if (stopping) return;
-      const wait = Math.min(60000, 4000 * Math.pow(2, Math.min(tries++, 4)));
-      log(`[supervise] إعادة تشغيل بعد ${Math.round(wait / 1000)} ثانية`);
+      // تباعد طويل: لو الكود نفسه بيكراش، مفيش فايدة من محاولة كل ٤ ثواني —
+      // كانت بتاكل CPU على الفاضي. بنجرّب ٥ مرات بس بتباعد متزايد، وبعدها
+      // البوت يستنى deploy جديد أو start.flag جديد.
+      const waits = [5000, 15000, 60000, 300000, 900000];
+      if (tries >= waits.length) {
+        log('[supervise] البوت كراش ٥ مرات — وقفت المحاولات لحد deploy جديد');
+        return;
+      }
+      const wait = waits[tries++];
+      log(`[supervise] إعادة تشغيل بعد ${Math.round(wait / 1000)} ثانية (محاولة ${tries}/${waits.length})`);
       setTimeout(startBot, wait);
     });
-    // أول ٦٠ ثانية من غير كراش = المشكلة مش مستمرة، نصّفر العدّاد.
-    setTimeout(() => { tries = 0; }, 60000);
+    // أول ٩٠ ثانية من غير كراش = المشكلة مش مستمرة، نصّفر العدّاد.
+    setTimeout(() => { tries = 0; }, 90000);
   } catch (e) {
     log(`[supervise] مش قادر أشغّل البوت: ${e && e.message}`);
   }
