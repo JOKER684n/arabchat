@@ -4245,6 +4245,61 @@ app.post('/api/messages/:id/react', requireUser, (req, res) => {
   res.json(payload);
 });
 
+/* ---------------- بوت الصوت (songbot) — للمالك بس ---------------- */
+// البوت بيشتغل كعملية منفصلة تحت المشرف (supervise.js). من هنا بنكتب
+// إعداداته مرة واحدة (أرقام التليفون مش بتتحط في الريبو) وبنقرا كود الربط.
+function songbotTokenOk(req) {
+  const token = process.env.APK_TOKEN || '';
+  return !!token && String(req.headers['x-apk-token'] || '') === token;
+}
+
+function songbotDir() {
+  return path.join(DATA_DIR, 'songbot');
+}
+
+app.post('/api/songbot/config', express.json({ limit: '4kb' }), function (req, res) {
+  if (!songbotTokenOk(req)) return res.status(403).json({ error: 'forbidden' });
+  const body = req.body || {};
+  const pair = String(body.pairPhone || '').replace(/\D/g, '');
+  const owner = String(body.ownerNumber || '').replace(/\D/g, '');
+  if (pair.length < 8 || owner.length < 8) return res.status(400).json({ error: 'أرقام ناقصة', code: 'BAD_NUMBERS' });
+  try {
+    const dir = songbotDir();
+    fs.mkdirSync(path.join(dir, 'session'), { recursive: true });
+    const file = path.join(dir, 'env.json');
+    fs.writeFileSync(file, JSON.stringify({ PAIR_PHONE: pair, OWNER_NUMBER: owner }, null, 1), { mode: 0o600 });
+    fs.writeFileSync(path.join(dir, 'start.flag'), new Date().toISOString());
+    return res.json({ ok: true, started: 'pending', dir });
+  } catch (e) {
+    return res.status(500).json({ error: 'مش قادر أكتب إعدادات البوت', code: 'WRITE_FAILED' });
+  }
+});
+
+app.get('/api/songbot/status', function (req, res) {
+  if (!songbotTokenOk(req)) return res.status(403).json({ error: 'forbidden' });
+  const dir = songbotDir();
+  let pairing = null;
+  let configured = false;
+  let log = '';
+  try { pairing = fs.readFileSync(path.join(dir, 'session', 'pairing.txt'), 'utf8').trim(); } catch (_) {}
+  try { configured = fs.existsSync(path.join(dir, 'env.json')) || fs.existsSync(path.join(dir, 'start.flag')); } catch (_) {}
+  try {
+    const text = fs.readFileSync(path.join(dir, 'bot.log'), 'utf8');
+    log = text.slice(-2500);
+  } catch (_) {}
+  res.json({ configured: configured, pairing: pairing, log: log });
+});
+
+app.get('/api/songbot/pairing', function (req, res) {
+  if (!songbotTokenOk(req)) return res.status(403).json({ error: 'forbidden' });
+  try {
+    const pairing = fs.readFileSync(path.join(songbotDir(), 'session', 'pairing.txt'), 'utf8').trim();
+    return res.json({ pairing: pairing });
+  } catch (_) {
+    return res.status(404).json({ error: 'لسه مفيش كود', code: 'NO_CODE' });
+  }
+});
+
 /* ---------------- تحديث ملف التطبيق ---------------- */
 app.post('/api/app-apk', (req, res) => {
   const token = process.env.APK_TOKEN;

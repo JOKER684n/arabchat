@@ -1,0 +1,7 @@
+node_modules
+songbot/node_modules
+.git
+data
+test
+build
+*.log
