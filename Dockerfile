@@ -28,7 +28,9 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /app/node_modules ./node_modules
 COPY . .
-COPY --from=build /app/songbot/node_modules ./songbot/node_modules
+# البوت كامل (الكود + node_modules) من مرحلة البناء — قبل كده كنت بنسخ
+# node_modules بس، فالكود ما كانش بيوصل لصورة التشغيل خالص.
+COPY --from=build /app/songbot ./songbot
 RUN mkdir -p /app/data && chown -R node:node /app
 USER node
 EXPOSE 3000
