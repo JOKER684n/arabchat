@@ -19,9 +19,9 @@
   "maxAccounts": 3
  },
  "appVersion": {
-  "versionCode": 137,
-  "versionName": "3.0.124",
+  "versionCode": 138,
+  "versionName": "3.0.125",
   "url": "https://arab-chat.song-dev.my.id/arabchat-latest.apk",
-  "notes": "مشاركة موقعك التقريبية بقت تشتغل بمحافظة تختارها بنفسك من غير إذن موقع، والشريط بيقولك لو اللقطة مش بتوصل"
+  "notes": "مشاركة الموقع النشطة بقت تفضل تحدّث وهي شغالة حتى لو قفل الشات، وبتقف لما التطبيق يروح للخلفية"
  }
 }
