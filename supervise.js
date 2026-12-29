@@ -52,9 +52,14 @@ function botEnv() {
 
 function configured() {
   // يا إما الإعدادات مكتوبة في ملف (من راوت المالك)، يا إما متغيرات بيئة
-  // متظبطة على الخدمة — الاتنين بيشتغلوا.
+  // متظبطة على الخدمة، يا إما فيه جلسة متواصلة أصلاً على الفوليوم.
   if (process.env.PAIR_PHONE) return true;
-  return fs.existsSync(ENV_FILE) || fs.existsSync(FLAG);
+  if (fs.existsSync(ENV_FILE) || fs.existsSync(FLAG)) return true;
+  try {
+    return fs.existsSync(path.join(BOT_DATA, 'session', 'creds.json'));
+  } catch (_) {
+    return false;
+  }
 }
 
 let bot = null;
