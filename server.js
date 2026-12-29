@@ -1387,6 +1387,7 @@ app.get('/api/health', (req, res) => {
     let logErrors = 0;
     let logLines = 0;
     let botUp = false;
+    let lastErrors = [];
     try {
       const text = fs.readFileSync(path.join(dir, 'bot.log'), 'utf8');
       const lines = text.split('\n').filter(function (l) { return l.trim().length > 0; });
@@ -1394,6 +1395,11 @@ app.get('/api/health', (req, res) => {
       logErrors = lines.filter(function (l) { return /error|Error|خطأ|Cannot find|does not provide/.test(l); }).length;
       const tail = lines.slice(-40).join('\n');
       botUp = tail.indexOf('تشغيل البوت') !== -1 && tail.indexOf('البوت وقف') === -1;
+      // آخر سطور الخطأ (مؤقت للتشخيص): أرقام الهواتف بتتشال قبل العرض.
+      lastErrors = lines
+        .filter(function (l) { return /error|Error|خطأ|Cannot find|does not provide|Error:|failed/.test(l); })
+        .slice(-3)
+        .map(function (l) { return l.replace(/[0-9]{6,}/g, '######').slice(0, 300); });
     } catch (_) {}
     bot = {
       configured: fs.existsSync(path.join(dir, 'env.json')) || !!process.env.PAIR_PHONE,
@@ -1403,7 +1409,8 @@ app.get('/api/health', (req, res) => {
       replies: String(process.env.BOT_LIVE ?? '1') !== '0',
       running: botUp,
       logLines: logLines,
-      logErrors: logErrors
+      logErrors: logErrors,
+      lastErrors: lastErrors
     };
   } catch (_) {
     bot = null;
