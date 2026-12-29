@@ -1,9 +1,14 @@
 name: Promote uploaded APK to the fixed download link
 
-# جيت-هَب بيسمّي أي تحميل متكرر "arabchat-latest (N).apk"، وإحنا ساعات بنرفع
-# "arabchat-latest-<versionCode>.apk" — الوظيفة دي بتنسخ أحدث نسخة مرفوعة (أكبر
-# من 1MB) على الاسم الثابت arabchat-latest.apk بعد كل رفع، فاللينك الثابت يفضل
-# محدّث من غير أي خطوة يدوية.
+# اللينك الثابت public/arabchat-latest.apk بيتكتب مباشرة من الناشر (رفع الملف
+# بنفس الاسم بيستبدله في مكانه)، والخادم بيخدمه من /app.apk. الوظيفة دي شبكة
+# أمان بس: لو الملف الثابت مش موجود أو تالف (<1MB) بتنسخ عليه أعلى نسخة
+# مرقّمة موجودة، وغير كده بتتحقق وتطبع البصمة وتخرج ناجحة من غير أي كتابة.
+#
+# كانت قبل كده بتنسخ "أحدث" ملف بالاسم على اللينك الثابت — وده غلط في اتجاهين:
+# (١) كانت بتنزّل اللينك لنسخة قديمة لأن أعلى رقم في اسم الملف مش أعلى نسخة
+#     فعليًا (arabchat-latest-129.apk فضل أعلى رقم موجود)، و(٢) الـpush كان
+#     بيترفض لأن كوميت الـbootstrap بيوصل بعدها بثواني، فالوظيفة تفشل كل مرة.
 on:
   push:
     branches: [main]
@@ -15,33 +20,60 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: promote-apk
+  cancel-in-progress: false
+
 jobs:
   promote:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Copy newest uploaded APK onto the fixed name
+
+      - name: Verify the fixed link (repair only if it is broken)
         run: |
           set -euo pipefail
+          fixed=public/arabchat-latest.apk
+          if [ -f "$fixed" ]; then
+            size=$(stat -c %s "$fixed")
+          else
+            size=0
+          fi
+          echo "fixed link: $fixed (${size} bytes)"
+          if [ "$size" -gt 1048576 ]; then
+            echo "sha256: $(sha256sum "$fixed" | cut -d' ' -f1)"
+            echo "OK: اللينك الثابت سليم — مفيش حاجة تتكتب"
+            exit 0
+          fi
+
+          echo "اللينك الثابت مش موجود أو تالف — بندوّر على أعلى نسخة مرقّمة"
           best=""
           bestn=-1
-          for f in public/arabchat-latest*.apk; do
+          for f in public/arabchat-latest-[0-9]*.apk; do
             [ -f "$f" ] || continue
-            size=$(stat -c %s "$f")
-            [ "$size" -gt 1048576 ] || continue
+            s=$(stat -c %s "$f")
+            [ "$s" -gt 1048576 ] || continue
             base=$(basename "$f")
-            n=0
-            # GitHub بيسمّي التحميل المتكرر "name (N).apk"، فبنتجاهل اللاحقة دي
-            # وبنقرا رقم النسخة من الاسم نفسه مهما كان مكرر كام مرة.
-            if [[ "$base" =~ ^arabchat-latest[\ -]([0-9]+)(\ \([0-9]+\))?\.apk$ ]]; then n=${BASH_REMATCH[1]}; fi
-            if [ "$n" -ge "$bestn" ]; then bestn=$n; best=$f; fi
+            if [[ "$base" =~ ^arabchat-latest-([0-9]+)\.apk$ ]]; then
+              n=${BASH_REMATCH[1]}
+              if [ "$n" -gt "$bestn" ]; then bestn=$n; best=$f; fi
+            fi
           done
-          if [ -z "$best" ]; then echo "no uploaded apk found"; exit 0; fi
-          echo "newest: $best ($bestn)"
-          if cmp -s "$best" public/arabchat-latest.apk; then echo "fixed link already current"; exit 0; fi
-          cp "$best" public/arabchat-latest.apk
+          if [ -z "$best" ]; then
+            echo "مفيش نسخة مرقّمة صالحة — مش بنكتب حاجة"
+            exit 0
+          fi
+          echo "repairing with: $best ($bestn)"
+          cp "$best" "$fixed"
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add public/arabchat-latest.apk
-          git commit -m "public: fixed link -> $(basename "$best")"
-          git push
+          git add "$fixed"
+          git commit -m "public: repair fixed link from $(basename "$best")"
+          # كوميتات تانية بتوصل على main في نفس اللحظة، فبنجرّب push مع rebase
+          # بدل ما نفشل مرة واحدة.
+          for i in 1 2 3 4 5; do
+            git pull --rebase --autostash origin main
+            if git push; then echo "pushed on attempt $i"; exit 0; fi
+            sleep $((i * 3))
+          done
+          echo "تعذّر الـpush بعد ٥ محاولات"; exit 1
