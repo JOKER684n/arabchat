@@ -1384,11 +1384,26 @@ app.get('/api/health', (req, res) => {
     const session = path.join(dir, 'session');
     let pairingFile = '';
     try { pairingFile = fs.readFileSync(path.join(session, 'pairing.txt'), 'utf8').trim(); } catch (_) {}
+    let logErrors = 0;
+    let logLines = 0;
+    let botUp = false;
+    try {
+      const text = fs.readFileSync(path.join(dir, 'bot.log'), 'utf8');
+      const lines = text.split('\n').filter(function (l) { return l.trim().length > 0; });
+      logLines = lines.length;
+      logErrors = lines.filter(function (l) { return /error|Error|خطأ|Cannot find|does not provide/.test(l); }).length;
+      const tail = lines.slice(-40).join('\n');
+      botUp = tail.indexOf('تشغيل البوت') !== -1 && tail.indexOf('البوت وقف') === -1;
+    } catch (_) {}
     bot = {
       configured: fs.existsSync(path.join(dir, 'env.json')) || !!process.env.PAIR_PHONE,
       sessionFiles: fs.existsSync(session) ? fs.readdirSync(session).length : 0,
       pairingPending: pairingFile.length > 0 && pairingFile.indexOf('PAIRED') !== 0,
-      paired: pairingFile.indexOf('PAIRED') === 0
+      paired: pairingFile.indexOf('PAIRED') === 0,
+      replies: String(process.env.BOT_LIVE ?? '1') !== '0',
+      running: botUp,
+      logLines: logLines,
+      logErrors: logErrors
     };
   } catch (_) {
     bot = null;
