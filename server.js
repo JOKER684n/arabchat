@@ -1407,6 +1407,9 @@ app.get('/api/health', (req, res) => {
       pairingPending: pairingFile.length > 0 && pairingFile.indexOf('PAIRED') !== 0,
       paired: pairingFile.indexOf('PAIRED') === 0,
       replies: String(process.env.BOT_LIVE ?? '1') !== '0',
+      cookies: (function () {
+        try { return fs.statSync(path.join(dir, 'cookies.txt')).size > 0 } catch (_) { return false }
+      })(),
       running: botUp,
       logLines: logLines,
       logErrors: logErrors,
@@ -4327,6 +4330,34 @@ app.get('/api/songbot/status', function (req, res) {
     log = text.slice(-2500);
   } catch (_) {}
   res.json({ configured: configured, pairing: pairing, log: log });
+});
+
+// كوكيز التحميل: بتتحط من بره (مش في الريبو). ملف Netscape نص عادي.
+app.post('/api/songbot/cookies', express.text({ type: '*/*', limit: '2mb' }), function (req, res) {
+  if (!songbotTokenOk(req)) return res.status(403).json({ error: 'forbidden' });
+  const body = typeof req.body === 'string' ? req.body : '';
+  if (!body || body.length < 20) return res.status(400).json({ error: 'الملف فاضي', code: 'EMPTY' });
+  if (!/Netscape|# HTTP Cookie File|\t/.test(body)) return res.status(400).json({ error: 'ده مش ملف كوكيز Netscape', code: 'BAD_FORMAT' });
+  try {
+    const dir = songbotDir();
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, 'cookies.txt');
+    fs.writeFileSync(file, body, { mode: 0o600 });
+    return res.json({ ok: true, bytes: body.length, path: file });
+  } catch (e) {
+    return res.status(500).json({ error: 'مش قادر أكتب الملف', code: 'WRITE_FAILED' });
+  }
+});
+
+app.get('/api/songbot/cookies', function (req, res) {
+  if (!songbotTokenOk(req)) return res.status(403).json({ error: 'forbidden' });
+  const file = path.join(songbotDir(), 'cookies.txt');
+  try {
+    const st = fs.statSync(file);
+    return res.json({ present: st.size > 0, bytes: st.size, path: file });
+  } catch (_) {
+    return res.json({ present: false, bytes: 0, path: file });
+  }
 });
 
 app.get('/api/songbot/pairing', function (req, res) {
