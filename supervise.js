@@ -51,6 +51,9 @@ function botEnv() {
 }
 
 function configured() {
+  // يا إما الإعدادات مكتوبة في ملف (من راوت المالك)، يا إما متغيرات بيئة
+  // متظبطة على الخدمة — الاتنين بيشتغلوا.
+  if (process.env.PAIR_PHONE) return true;
   return fs.existsSync(ENV_FILE) || fs.existsSync(FLAG);
 }
 
