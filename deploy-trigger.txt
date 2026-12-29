@@ -1,0 +1,2 @@
+deploy trigger — picks up songbot commit 7fd34c1 (245 commands)
+when: 2026-12-29T20:06:28Z
