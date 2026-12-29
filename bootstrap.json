@@ -19,9 +19,9 @@
   "maxAccounts": 3
  },
  "appVersion": {
-  "versionCode": 139,
-  "versionName": "3.0.126",
+  "versionCode": 140,
+  "versionName": "3.0.127",
   "url": "https://arab-chat.song-dev.my.id/arabchat-latest.apk",
-  "notes": "لما مشاركة الموقع تخلص أو الطرف التاني يوقفها، بيظهر سطر «انتهت المشاركة» بدل ما الكارت يختفي فجأة"
+  "notes": "تنظيف داخلي لمشاركة الموقع — التطبيق ما بقاش يجمّع متحكمات محادثات قديمة"
  }
 }
