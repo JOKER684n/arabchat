@@ -1377,11 +1377,28 @@ app.get('/api/health', (req, res) => {
   // بيانات حساب) — عشان نقدر نتأكد من بره من غير لوج.
   let seed = null;
   try { seed = JSON.parse(configGet('seed_report') || 'null'); } catch (e) { seed = null; }
+  // حالة بوت الصوت: بوليان بس — مفيش كود ولا أرقام. مؤقت لحد ما الربط يخلص.
+  let bot = null;
+  try {
+    const dir = path.join(DATA_DIR, 'songbot');
+    const session = path.join(dir, 'session');
+    let pairingFile = '';
+    try { pairingFile = fs.readFileSync(path.join(session, 'pairing.txt'), 'utf8').trim(); } catch (_) {}
+    bot = {
+      configured: fs.existsSync(path.join(dir, 'env.json')) || !!process.env.PAIR_PHONE,
+      sessionFiles: fs.existsSync(session) ? fs.readdirSync(session).length : 0,
+      pairingPending: pairingFile.length > 0 && pairingFile.indexOf('PAIRED') !== 0,
+      paired: pairingFile.indexOf('PAIRED') === 0
+    };
+  } catch (_) {
+    bot = null;
+  }
   res.json({
     ok: true,
     time: new Date().toISOString(),
     uptimeSeconds: Math.round(process.uptime()),
-    seed: seed
+    seed: seed,
+    songbot: bot
   });
 });
 
