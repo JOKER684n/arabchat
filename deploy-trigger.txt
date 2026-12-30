@@ -1,2 +1,2 @@
-deploy trigger — songbot .اصدار build stamp (287 commands)
-when: 2026-12-30T07:53:38Z
+deploy trigger — smarter unknown-command reply (287 commands)
+when: 2026-12-30T10:54:14Z
