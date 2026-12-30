@@ -1410,6 +1410,14 @@ app.get('/api/health', (req, res) => {
       cookies: (function () {
         try { return fs.statSync(path.join(dir, 'cookies.txt')).size > 0 } catch (_) { return false }
       })(),
+      // بصمة بناء كود البوت (سطر واحد): من الصورة ومن الفوليوم لو موجودة.
+      // بوليان مش كفاية هنا — عايزين نعرف أي بناء شغّال فعلاً من بره من غير لوج.
+      build: (function () {
+        try { return fs.readFileSync(path.join(__dirname, 'songbot', 'BUILD'), 'utf8').trim().slice(0, 200) } catch (_) { return '' }
+      })(),
+      volumeBuild: (function () {
+        try { return fs.readFileSync(path.join(dir, 'BUILD'), 'utf8').trim().slice(0, 200) } catch (_) { return '' }
+      })(),
       running: botUp,
       logLines: logLines,
       logErrors: logErrors,

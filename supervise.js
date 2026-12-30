@@ -33,6 +33,41 @@ function log(line) {
   } catch (_) {}
 }
 
+// ---- كود البوت اللي بيتشغل فعلاً ----
+// البوت بيشتغل من نسخة الصورة (BOT_DIR = /app/songbot) ودي اللي بتتحدّث مع كل deploy.
+// لو فيه نسخة كود قديمة على الفوليوم (/app/data/songbot) من تصميم قديم، بنستبدل
+// كودها بكود الصورة لما الـBUILD يختلف — من غير ما نلمس الجلسة ولا الكوكيز
+// ولا اللوج ولا قاعدة البيانات. كده مستحيل حد يشغّل كود قديم بالغلط.
+const IMAGE_BUILD = (function () {
+  try { return fs.readFileSync(path.join(BOT_DIR, 'BUILD'), 'utf8').trim(); } catch (_) { return ''; }
+})();
+const BUILD_STAMP = path.join(BOT_DATA, 'BUILD.image');
+const KEEP_ON_VOLUME = new Set([
+  'session', 'SubBot', 'cookies.txt', 'bot.log', 'env.json', 'start.flag',
+  'database.json', 'node_modules', 'tmp', 'BUILD.image',
+]);
+
+function syncVolumeCopy() {
+  try {
+    if (!fs.existsSync(path.join(BOT_DATA, 'index.js'))) return; // مفيش نسخة كود على الفوليوم
+    let stamp = '';
+    try { stamp = fs.readFileSync(BUILD_STAMP, 'utf8').trim(); } catch (_) {}
+    if (stamp && stamp === IMAGE_BUILD) return; // نفس البناء
+    let copied = 0;
+    for (const name of fs.readdirSync(BOT_DIR)) {
+      if (KEEP_ON_VOLUME.has(name)) continue;
+      try {
+        fs.cpSync(path.join(BOT_DIR, name), path.join(BOT_DATA, name), { recursive: true, force: true });
+        copied++;
+      } catch (_) {}
+    }
+    try { fs.writeFileSync(BUILD_STAMP, IMAGE_BUILD + '\n'); } catch (_) {}
+    log(`[supervise] حدّثت نسخة الفوليوم من كود الصورة (${copied} عنصر)`);
+  } catch (e) {
+    log(`[supervise] مش قادر أحدّث نسخة الفوليوم: ${e && e.message}`);
+  }
+}
+
 function botEnv() {
   const env = Object.assign({}, process.env, {
     SESSION_DIR: path.join(BOT_DATA, 'session'),
@@ -119,6 +154,8 @@ app.on('exit', (code) => {
   process.exit(code == null ? 1 : code);
 });
 
+log(`[supervise] كود البوت من الصورة: ${BOT_DIR} · BUILD: ${IMAGE_BUILD || 'مش معروف'}`);
+syncVolumeCopy();
 if (configured()) startBot();
 setInterval(() => { if (!bot && configured()) startBot(); }, 5000);
 
