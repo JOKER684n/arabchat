@@ -31,6 +31,10 @@ COPY . .
 # البوت كامل (الكود + node_modules) من مرحلة البناء — قبل كده كنت بنسخ
 # node_modules بس، فالكود ما كانش بيوصل لصورة التشغيل خالص.
 COPY --from=build /app/songbot ./songbot
+# yt-dlp (بييجي مع حزم البوت عن طريق youtube-dl-exec) على الـPATH كمان
+RUN if [ -x /app/songbot/node_modules/youtube-dl-exec/bin/yt-dlp ]; then \
+      ln -sf /app/songbot/node_modules/youtube-dl-exec/bin/yt-dlp /usr/local/bin/yt-dlp; \
+    fi
 RUN mkdir -p /app/data && chown -R node:node /app
 USER node
 EXPOSE 3000
