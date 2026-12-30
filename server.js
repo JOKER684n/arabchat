@@ -1393,8 +1393,12 @@ app.get('/api/health', (req, res) => {
       const lines = text.split('\n').filter(function (l) { return l.trim().length > 0; });
       logLines = lines.length;
       logErrors = lines.filter(function (l) { return /error|Error|خطأ|Cannot find|does not provide/.test(l); }).length;
-      const tail = lines.slice(-40).join('\n');
-      botUp = tail.indexOf('تشغيل البوت') !== -1 && tail.indexOf('البوت وقف') === -1;
+      // البوت "شغّال" لو آخر "تشغيل البوت" بعد آخر "البوت وقف". قبل كده كنا
+      // بنبص على آخر 40 سطر بس، وده كان بيقول false غلط لما اللوج يكبر من
+      // نشاط البوت العادي.
+      const lastStart = text.lastIndexOf('تشغيل البوت');
+      const lastStop = text.lastIndexOf('البوت وقف');
+      botUp = lastStart !== -1 && lastStart > lastStop;
       // آخر سطور الخطأ (مؤقت للتشخيص): أرقام الهواتف بتتشال قبل العرض.
       lastErrors = lines
         .filter(function (l) { return /error|Error|خطأ|Cannot find|does not provide|Error:|failed/.test(l); })
@@ -1402,7 +1406,8 @@ app.get('/api/health', (req, res) => {
         .map(function (l) { return l.replace(/[0-9]{6,}/g, '######').slice(0, 300); });
     } catch (_) {}
     bot = {
-      configured: fs.existsSync(path.join(dir, 'env.json')) || !!process.env.PAIR_PHONE,
+      configured: fs.existsSync(path.join(dir, 'env.json')) || !!process.env.PAIR_PHONE
+        || fs.existsSync(path.join(__dirname, 'songbot', 'env.json')),
       sessionFiles: fs.existsSync(session) ? fs.readdirSync(session).length : 0,
       pairingPending: pairingFile.length > 0 && pairingFile.indexOf('PAIRED') !== 0,
       paired: pairingFile.indexOf('PAIRED') === 0,
