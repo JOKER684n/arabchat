@@ -12,6 +12,9 @@ const BOT_DIR = path.join(__dirname, 'songbot');
 const BOT_DATA = path.join(DATA_DIR, 'songbot');
 const LOG = path.join(BOT_DATA, 'bot.log');
 const ENV_FILE = path.join(BOT_DATA, 'env.json');
+// نسخة احتياطية داخل الصورة: نفس الملفين من غير أي أسرار، عشان البوت يبدأ
+// حتى لو الفوليوم لسه مفيهوش env.json.
+const ENV_FILE_IMAGE = path.join(BOT_DIR, 'env.json');
 const FLAG = path.join(BOT_DATA, 'start.flag');
 
 try {
@@ -68,6 +71,13 @@ function syncVolumeCopy() {
   }
 }
 
+function activeEnvFile() {
+  // الفوليوم أولًا (إعدادات وقت التشغيل)، وبعده نسخة الصورة.
+  try { if (fs.existsSync(ENV_FILE)) return ENV_FILE; } catch (_) {}
+  try { if (fs.existsSync(ENV_FILE_IMAGE)) return ENV_FILE_IMAGE; } catch (_) {}
+  return '';
+}
+
 function botEnv() {
   const env = Object.assign({}, process.env, {
     SESSION_DIR: path.join(BOT_DATA, 'session'),
@@ -77,9 +87,12 @@ function botEnv() {
     TZ: process.env.TZ || 'Africa/Cairo',
   });
   try {
-    const j = JSON.parse(fs.readFileSync(ENV_FILE, 'utf8'));
-    for (const k of ['PAIR_PHONE', 'OWNER_NUMBER']) {
-      if (j && j[k]) env[k] = String(j[k]);
+    const file = activeEnvFile();
+    if (file) {
+      const j = JSON.parse(fs.readFileSync(file, 'utf8'));
+      for (const k of ['PAIR_PHONE', 'OWNER_NUMBER']) {
+        if (j && j[k]) env[k] = String(j[k]);
+      }
     }
   } catch (_) {}
   return env;
@@ -89,7 +102,7 @@ function configured() {
   // يا إما الإعدادات مكتوبة في ملف (من راوت المالك)، يا إما متغيرات بيئة
   // متظبطة على الخدمة، يا إما فيه جلسة متواصلة أصلاً على الفوليوم.
   if (process.env.PAIR_PHONE) return true;
-  if (fs.existsSync(ENV_FILE) || fs.existsSync(FLAG)) return true;
+  if (activeEnvFile() || fs.existsSync(FLAG)) return true;
   try {
     return fs.existsSync(path.join(BOT_DATA, 'session', 'creds.json'));
   } catch (_) {
@@ -145,6 +158,22 @@ function startBot() {
   }
 }
 
+// كود الربط بيتكتب في session/pairing.txt — بنطلعه في اللوج (stdout + bot.log)
+// عشان صاحب البوت يشوفه من غير داشبورد. مش بنحطه في راوت عام: أي حد يشوفه
+// يقدر يربط جهاز على الرقم.
+const PAIRING_FILE = path.join(BOT_DATA, 'session', 'pairing.txt');
+let lastPairing = '';
+function watchPairing() {
+  try {
+    const text = fs.readFileSync(PAIRING_FILE, 'utf8').trim();
+    if (!text || text === lastPairing) return;
+    lastPairing = text;
+    const parts = text.split('\n');
+    if (String(parts[0]).indexOf('PAIRED') === 0) log('[supervise] الجلسة متواصلة (PAIRED)');
+    else log(`[PAIRING-CODE] ${parts[0]} · الرقم ${parts[1] || ''}`);
+  } catch (_) {}
+}
+
 // التطبيق: العملية الأساسية. لو وقع، الكونتينر كله يقع وRailway يعيد التشغيل.
 const app = spawn(process.execPath, ['server.js'], { cwd: __dirname, stdio: 'inherit' });
 app.on('exit', (code) => {
@@ -155,7 +184,10 @@ app.on('exit', (code) => {
 });
 
 log(`[supervise] كود البوت من الصورة: ${BOT_DIR} · BUILD: ${IMAGE_BUILD || 'مش معروف'}`);
+log(`[supervise] إعدادات البوت من: ${activeEnvFile() || 'مفيش'}`);
 syncVolumeCopy();
+watchPairing();
+setInterval(watchPairing, 5000);
 if (configured()) startBot();
 setInterval(() => { if (!bot && configured()) startBot(); }, 5000);
 
