@@ -1,2 +1,2 @@
-deploy trigger — menu image self-hosted at /menu.jpg (songbot 286 commands)
-when: 2026-12-30T04:52:31Z
+deploy trigger — menu image fallback + self-host (songbot 286)
+when: 2026-12-30T04:53:50Z
