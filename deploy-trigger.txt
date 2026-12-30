@@ -1,2 +1,2 @@
-deploy trigger — picks up songbot help/search commands (286 commands)
-when: 2026-12-30T01:52:10Z
+deploy trigger — menu image self-hosted at /menu.jpg (songbot 286 commands)
+when: 2026-12-30T04:52:31Z
