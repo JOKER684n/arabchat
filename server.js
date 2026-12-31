@@ -1385,6 +1385,7 @@ app.get('/api/health', (req, res) => {
     let pairingFile = '';
     try { pairingFile = fs.readFileSync(path.join(session, 'pairing.txt'), 'utf8').trim(); } catch (_) {}
     let logErrors = 0;
+    let errorsSinceBoot = 0;
     let logLines = 0;
     let botUp = false;
     let lastErrors = [];
@@ -1392,7 +1393,15 @@ app.get('/api/health', (req, res) => {
       const text = fs.readFileSync(path.join(dir, 'bot.log'), 'utf8');
       const lines = text.split('\n').filter(function (l) { return l.trim().length > 0; });
       logLines = lines.length;
-      logErrors = lines.filter(function (l) { return /error|Error|خطأ|Cannot find|does not provide/.test(l); }).length;
+      const ERR_RE = /error|Error|خطأ|Cannot find|does not provide/;
+      logErrors = lines.filter(function (l) { return ERR_RE.test(l); }).length;
+      // اللوج تراكمي على الفوليوم (بيتقصّر عند 200KB بس)، فعدّاد الأخطاء الكلي
+      // مش بيقول حاجة عن التشغيل الحالي. ده عدّاد من آخر «تشغيل البوت» بس.
+      try {
+        const idx = text.lastIndexOf('تشغيل البوت');
+        const since = idx === -1 ? text : text.slice(idx);
+        errorsSinceBoot = since.split('\n').filter(function (l) { return l.trim().length > 0 && ERR_RE.test(l); }).length;
+      } catch (_) { errorsSinceBoot = 0; }
       // البوت "شغّال" لو آخر "تشغيل البوت" بعد آخر "البوت وقف". قبل كده كنا
       // بنبص على آخر 40 سطر بس، وده كان بيقول false غلط لما اللوج يكبر من
       // نشاط البوت العادي.
@@ -1426,6 +1435,7 @@ app.get('/api/health', (req, res) => {
       running: botUp,
       logLines: logLines,
       logErrors: logErrors,
+      errorsSinceBoot: errorsSinceBoot,
       lastErrors: lastErrors
     };
   } catch (_) {
